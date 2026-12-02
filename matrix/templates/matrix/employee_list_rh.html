@@ -1276,6 +1276,133 @@
         padding: 0.75rem;
     }
 }
+
+
+/* HEADER */
+.employees-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+}
+
+.employees-filters {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+}
+
+/* STATUS TABS */
+.status-tabs {
+    display: flex;
+    align-items: center;
+    padding: 5px;
+    gap: 4px;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+}
+
+.status-tab {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 10px 16px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: #64748b;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.25s ease;
+}
+
+.status-tab:hover {
+    background: #e2e8f0;
+    color: #334155;
+}
+
+/* SELECTED STATUS */
+.status-tab.active {
+    background: #ffffff;
+    color: #2563eb;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+}
+
+.status-tab.active i {
+    color: #2563eb;
+}
+
+/* SEARCH */
+.employee-search {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    height: 43px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    transition: 0.2s;
+}
+
+.employee-search:focus-within {
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 3px rgba(59,130,246,0.1);
+}
+
+.employee-search > i {
+    color: #94a3b8;
+}
+
+.employee-search input {
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 13px;
+    width: 230px;
+    min-width: 0;
+    color: #334155;
+}
+
+.search-submit {
+    border: none;
+    background: transparent;
+    color: #2563eb;
+    cursor: pointer;
+}
+
+/* RESPONSIVE */
+@media (max-width: 768px) {
+    .employees-header,
+    .employees-filters {
+        width: 100%;
+    }
+
+    .employees-filters {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .status-tabs {
+        justify-content: space-between;
+    }
+
+    .status-tab {
+        flex: 1;
+        padding: 10px 8px;
+    }
+
+    .employee-search input {
+        width: 100%;
+        flex: 1;
+    }
+}
+
     </style>
 </head>
 <body>
@@ -1709,26 +1836,64 @@ const Toast = {
             </div>
             <!-- EMPLOYEES TABLE -->
             <div class="card fade-in">
-                <div class="card-header">
-                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
-                        <h2 class="card-title">
-                            <i class="fas fa-users"></i>
-                            Liste des employés ({{ employees|length }})
-                        </h2>
-                        
-                        <!-- SEARCH FORM -->
-                        <form method="get" class="search-box">
-                            <i class="fas fa-search"></i>
-                            <input 
-                                type="text" 
-                                name="q" 
-                                placeholder="Rechercher par nom, prénom ou matricule..." 
-                                value="{{ query }}"
-                            />
-                            <button type="submit" style="display: none;"></button>
-                        </form>
-                    </div>
-                </div>
+                
+<div class="card-header">
+    <div class="employees-header">
+
+        <h2 class="card-title">
+            <i class="fas fa-users"></i>
+            Liste des employés ({{ employees|length }})
+        </h2>
+
+        <form method="get" class="employees-filters">
+
+            <!-- STATUS FILTERS -->
+            <div class="status-tabs">
+
+                <button type="submit"
+                        name="status"
+                        value="active"
+                        class="status-tab {% if status == 'active' %}active{% endif %}">
+                    <i class="fas fa-check-circle"></i>
+                    Actifs
+                </button>
+
+                <button type="submit"
+                        name="status"
+                        value="inactive"
+                        class="status-tab {% if status == 'inactive' %}active{% endif %}">
+                    <i class="fas fa-times-circle"></i>
+                    Inactifs
+                </button>
+
+                <button type="submit"
+                        name="status"
+                        value="all"
+                        class="status-tab {% if status == 'all' %}active{% endif %}">
+                    <i class="fas fa-users"></i>
+                    Tous
+                </button>
+
+            </div>
+
+            <!-- SEARCH -->
+            <div class="employee-search">
+                <i class="fas fa-search"></i>
+
+                <input type="text"
+                       name="q"
+                       value="{{ query|default:'' }}"
+                       placeholder="Nom, prénom ou matricule...">
+
+                <button type="submit" class="search-submit">
+                    <i class="fas fa-arrow-right"></i>
+                </button>
+            </div>
+
+        </form>
+    </div>
+</div>
+
                 
                 <div class="card-body" style="padding: 0;">
     <div style="overflow-x: auto;">
@@ -1764,6 +1929,7 @@ const Toast = {
                             <i class="fas fa-id-badge" style="margin-right: 4px;"></i>
                             {{ employee.matricule }}
                         </span>
+                        <span class="badge">{{ employee.is_active|yesno:"Actif,Inactif" }}</span>
                     </td>
                     <td>
                         {% if employee.line %}
@@ -1789,12 +1955,11 @@ const Toast = {
                                 Modifier
                             </a>
                             <form method="post" 
-                                  action="{% url 'rh_employee_delete' employee.id %}" 
-                                  style="display:inline;"
-                                  onsubmit="return confirm('⚠️ Supprimer {{ employee.first_name }} {{ employee.last_name }} ?')">
+                                  action="{% if employee.is_active %}{% url 'rh_employee_delete' employee.id %}{% else %}{% url 'rh_employee_reactivate' employee.id %}{% endif %}"
+                                  style="display:inline;">
                                 {% csrf_token %}
-                                <button type="submit" class="btn btn-warning" title="Supprimer">
-                                    <i class="fas fa-trash"></i>
+                                <button type="submit" class="btn btn-warning">
+                                    {% if employee.is_active %}Désactiver{% else %}Réactiver{% endif %}
                                 </button>
                             </form>
                         </div>

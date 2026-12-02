@@ -1,3 +1,4 @@
+from .permissions_leader_training import can_manage_leader_training
 import logging
 
 from django import forms
@@ -13,7 +14,9 @@ from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
 from django.shortcuts import render
 from django.contrib.auth.decorators import login_required
-from matrix.decorators import superuser_required
+from matrix.decorators import superuser_required, rh_required
+from .services_employee_status import set_employee_status
+from django.views.decorators.http import require_POST
 from matrix.resources import User
 from .models import Employee, LineTransfer, PendingEmployee, RequalificationApprovalRequest, Task, MatrixEntry, TrainingLevel
 from .serializers import EmployeeSerializer, TaskSerializer, MatrixEntrySerializer
@@ -63,13 +66,14 @@ class CustomLoginView(LoginView):
         return reverse('matrix_view')
     
 class EmployeeViewSet(viewsets.ModelViewSet):
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     serializer_class = EmployeeSerializer
     permission_classes = [IsAuthenticated]
     queryset = Employee.objects.none()
 
     def get_queryset(self):
         user = self.request.user
-        return Employee.objects.filter(manager=user)
+        return Employee.active_objects.filter(manager=user)
 
 
 class TaskViewSet(viewsets.ModelViewSet):
@@ -92,19 +96,19 @@ class MatrixEntryViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        return MatrixEntry.objects.filter(employee__manager=user)
+        return MatrixEntry.objects.filter(employee__manager=user, employee__is_active=True)
 
 
 def matrix_by_line(request, line_id):
     line = get_object_or_404(ProductionLine, id=line_id)
-    employees = Employee.objects.filter(line=line).order_by("last_name", "first_name")
+    employees = Employee.active_objects.filter(line=line).order_by("last_name", "first_name")
     tasks = Task.objects.all().order_by("order")
 
     matrix = []
     for task in tasks:
         row = {"task": task, "cells": []}
         for emp in employees:
-            cell = MatrixEntry.objects.filter(employee=emp, task=task).first()
+            cell = MatrixEntry.objects.filter(employee__is_active=True).filter(employee=emp, task=task).first()
             row["cells"].append(cell)
         matrix.append(row)
 
@@ -130,7 +134,7 @@ def matrix_view(request):
     # ================================================================
 
     my_decided_requests = (
-        TrainingApprovalRequest.objects.filter(
+        TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             requested_by=user,
             approved__isnull=False,
             notification_seen=False,
@@ -217,14 +221,14 @@ def matrix_view(request):
     try:
         if hasattr(user, "employee_profile"):
             team_leader_employee = (
-                user.employee_profile
+                (user.employee_profile if user.employee_profile.is_active else None)
             )
     except Exception:
         team_leader_employee = None
 
     if not team_leader_employee:
         team_leader_employee = (
-            Employee.objects.filter(
+            Employee.active_objects.filter(
                 Q(user=user)
                 | Q(
                     first_name__iexact=user.first_name,
@@ -359,7 +363,7 @@ def matrix_view(request):
     )
 
     team_leader_emp_ids = set(
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             user_id__in=team_leader_user_ids
         ).values_list("id", flat=True)
     )
@@ -371,7 +375,7 @@ def matrix_view(request):
 
     for leader_user in team_leader_users:
         leader_employee = (
-            Employee.objects.filter(
+            Employee.active_objects.filter(
                 Q(user=leader_user)
                 | Q(
                     first_name__iexact=(
@@ -401,7 +405,7 @@ def matrix_view(request):
     # ================================================================
 
     line_employees = (
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             visible_lines=current_line,
             manager=user,
         )
@@ -475,7 +479,7 @@ def matrix_view(request):
     # dans training_dict et ne sont donc pas affichées comme
     # niveaux acquis dans la matrice.
     all_training_records = (
-        TrainingRecord.objects.filter(
+        TrainingRecord.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task_id__in=task_ids,
             lines=current_line,
@@ -535,7 +539,7 @@ def matrix_view(request):
     # ================================================================
 
     requests_on_current_line = (
-        TrainingApprovalRequest.objects.filter(
+        TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task_id__in=task_ids,
             approved__isnull=True,
@@ -551,7 +555,7 @@ def matrix_view(request):
 
     # Anciennes demandes qui ne possèdent pas de ligne.
     requests_no_line_fallback = (
-        TrainingApprovalRequest.objects.filter(
+        TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task_id__in=task_ids,
             approved__isnull=True,
@@ -1147,7 +1151,7 @@ def employee_list(request):
     user = request.user
     
     # ✅ Récupérer les employés gérés par ce chef
-    employees = Employee.objects.filter(
+    employees = Employee.active_objects.filter(
         manager=user
     ).prefetch_related(
         'visible_lines'   # ✅ Pré-charger les lignes de visibilité
@@ -1246,7 +1250,7 @@ def employee_update(request, pk):
     """
     Modification d'un opérateur — met à jour les lignes de visibilité.
     """
-    employee = get_object_or_404(Employee, pk=pk, manager=request.user)
+    employee = get_object_or_404(Employee.active_objects, pk=pk, manager=request.user)
     
     if request.method == "POST":
         form = EmployeeForm(request.POST, instance=employee, user=request.user)
@@ -1281,27 +1285,13 @@ def employee_update(request, pk):
     })
 
 
-@login_required
+@rh_required
+@require_POST
 def employee_delete(request, pk):
-    """
-    Suppression d'un opérateur.
-    Le M2M visible_lines est supprimé automatiquement par Django.
-    """
-    employee = get_object_or_404(Employee, pk=pk, manager=request.user)
-    
-    if request.method == "POST":
-        emp_name = f"{employee.first_name} {employee.last_name}".strip()
-        employee.delete()  # ✅ Django supprime automatiquement les M2M
-        
-        messages.success(
-            request,
-            f"✅ {emp_name} a été supprimé(e) avec succès."
-        )
-        return redirect("employee_list")
-    
-    return render(request, "matrix/employee_confirm_delete.html", {
-        "employee": employee
-    })
+    get_object_or_404(Employee, pk=pk)
+    employee = set_employee_status(employee_id=pk, user=request.user, is_active=False)
+    messages.success(request, f"{employee} désactivé. Historique conservé.")
+    return redirect("employee_list_rh")
 
 
 
@@ -1312,7 +1302,7 @@ def training_requests_list(request):
     # Toutes les demandes appartenant au chef connecté.
     # Cette base permet de garantir qu'un chef ne peut jamais
     # consulter les demandes d'un autre chef via les filtres.
-    base_requests = TrainingApprovalRequest.objects.filter(
+    base_requests = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         requested_by=request.user,
     )
 
@@ -1362,7 +1352,7 @@ def training_requests_list(request):
 
     # Afficher uniquement les opérateurs pour lesquels
     # ce chef a déjà créé au moins une demande.
-    operators = Employee.objects.filter(
+    operators = Employee.active_objects.filter(
         pk__in=base_requests.values("employee_id")
     ).order_by("pk")
 
@@ -1574,8 +1564,25 @@ def requalification_plan_image(request, request_id):
 
 @login_required
 def training_record_list(request):
-    records = TrainingRecord.objects.filter(employee__manager=request.user)
-    return render(request, "matrix/trainingrecord_list.html", {"records": records})
+    records = (
+        TrainingRecord.objects.filter(employee__is_active=True, employee__manager=request.user)
+        .select_related("employee", "task", "trainer")
+        .prefetch_related("lines")
+    )
+    operators = {}
+    lines = {}
+    level_choices = dict(TrainingLevel.choices)
+    for record in records:
+        operators[record.employee_id] = record.employee
+        lines.update((line.pk, line) for line in record.lines.all())
+        level_choices.setdefault(record.level, f"Niveau {record.level}")
+
+    return render(request, "matrix/trainingrecord_list.html", {
+        "records": records,
+        "operators": sorted(operators.values(), key=lambda employee: (employee.last_name.casefold(), employee.first_name.casefold())),
+        "lines": sorted(lines.values(), key=lambda line: (line.name.casefold(), line.code)),
+        "level_choices": sorted(level_choices.items()),
+    })
 
 
 from django.db import transaction
@@ -1588,130 +1595,7 @@ from .models import (
 )
 
 
-def save_level_i_questionnaire(
-    *,
-    training_record,
-    form,
-    answered_by,
-    line,
-):
-    """
-    Enregistre le questionnaire correspondant au niveau I.
-
-    En cas de modification d'un niveau I existant :
-    - le questionnaire est mis à jour ;
-    - les anciennes réponses sont remplacées.
-    """
-
-    general_comment = (
-        form.cleaned_data.get(
-            "questionnaire_general_comment",
-            "",
-        )
-        or ""
-    ).strip()
-
-    questionnaire, created = (
-        TrainingQuestionnaire.objects.update_or_create(
-            training_record=training_record,
-            defaults={
-                "line": line,
-                "answered_by": answered_by,
-                "general_comment": general_comment,
-                "completed_at": timezone.now(),
-            },
-        )
-    )
-
-    # Remplacer les réponses précédentes.
-    questionnaire.answers.all().delete()
-
-    answers_to_create = []
-    questionnaire_is_compliant = True
-
-    for item in form.training_questions:
-        question = item["question"]
-        answer_field_name = item["answer_field"]
-        comment_field_name = item["comment_field"]
-
-        answer_value = form.cleaned_data.get(
-            answer_field_name
-        )
-
-        comment_value = (
-            form.cleaned_data.get(
-                comment_field_name,
-                "",
-            )
-            or ""
-        ).strip()
-
-        boolean_answer = None
-        text_answer = ""
-        answer_is_compliant = True
-
-        if (
-            question.answer_type
-            == TrainingQuestion.AnswerType.YES_NO
-        ):
-            boolean_answer = answer_value
-
-            if (
-                answer_value is not None
-                and question.expected_boolean
-                is not None
-            ):
-                answer_is_compliant = (
-                    answer_value
-                    == question.expected_boolean
-                )
-
-        elif (
-            question.answer_type
-            == TrainingQuestion.AnswerType.TEXT
-        ):
-            text_answer = str(
-                answer_value or ""
-            ).strip()
-
-        if (
-            question.is_blocking
-            and not answer_is_compliant
-        ):
-            questionnaire_is_compliant = False
-
-        answers_to_create.append(
-            TrainingQuestionAnswer(
-                questionnaire=questionnaire,
-                question=question,
-                question_text_snapshot=question.text,
-                answer_type_snapshot=question.answer_type,
-                boolean_answer=boolean_answer,
-                text_answer=text_answer,
-                comment=comment_value,
-                is_compliant=answer_is_compliant,
-            )
-        )
-
-    if answers_to_create:
-        TrainingQuestionAnswer.objects.bulk_create(
-            answers_to_create
-        )
-
-    questionnaire.is_compliant = (
-        questionnaire_is_compliant
-    )
-    questionnaire.save(
-        update_fields=[
-            "is_compliant",
-            "line",
-            "answered_by",
-            "general_comment",
-            "completed_at",
-        ]
-    )
-
-    return questionnaire
+from .services import save_level_i_questionnaire
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -1729,16 +1613,7 @@ from .models import (
 
 @login_required
 def training_record_create(request):
-    """
-    Niveau I :
-    - création du TrainingRecord en attente ;
-    - enregistrement du questionnaire ;
-    - création d'une demande RH ;
-    - aucune modification de la matrice avant validation RH.
-
-    Niveaux L et U :
-    - fonctionnement actuel avec demande RH.
-    """
+    """Submit one pending training using the same service as grouped entry."""
 
     employee_id = request.GET.get("employee")
     task_id = request.GET.get("task")
@@ -1746,228 +1621,21 @@ def training_record_create(request):
     level_id = request.GET.get("level")
 
     if request.method == "POST":
-        post_line_id = request.POST.get("line")
-
-        effective_line_id = (
-            post_line_id or line_id
-        )
-
-        form = TrainingRecordForm(
-            request.POST,
-            user=request.user,
-            selected_line_id=effective_line_id,
-        )
-
-        is_valid = form.is_valid()
-
-        # ========================================================
-        # NIVEAUX L ET U : DEMANDE RH CRÉÉE PAR LE FORMULAIRE
-        # ========================================================
-        if (
-            not is_valid
-            and form.rh_request_created
-        ):
-            info = form.rh_request_info
-
-            if info:
-                line_name = (
-                    info["line"].name
-                    if info.get("line")
-                    else "N/A"
-                )
-
-                if info.get("created"):
-                    messages.info(
-                        request,
-                        (
-                            "📋 Demande RH créée : "
-                            f"{info['employee']} — "
-                            f"{info['task']} — "
-                            f"niveau {info['level']} — "
-                            f"ligne « {line_name} »."
-                        ),
-                    )
-                else:
-                    messages.warning(
-                        request,
-                        (
-                            "⚠️ Une demande RH est déjà "
-                            "en attente pour cette formation."
-                        ),
-                    )
-
-            if effective_line_id:
-                return redirect(
-                    f"{reverse('matrix_view')}"
-                    f"?line_id={effective_line_id}"
-                )
-
-            return redirect("matrix_view")
-
-        # ========================================================
-        # NIVEAU I VALIDE
-        # ========================================================
-        if is_valid:
-            employee = form.cleaned_data["employee"]
-            task = form.cleaned_data["task"]
-            level = int(form.cleaned_data["level"])
-            line = form.cleaned_data["line"]
-            training_date = form.cleaned_data["date"]
-            trainer = form.cleaned_data.get("trainer")
-
-            if level != TrainingLevel.IN_TRAINING:
-                messages.error(
-                    request,
-                    (
-                        "❌ Les niveaux L et U doivent être "
-                        "envoyés via une demande RH."
-                    ),
-                )
-
-                return render(
-                    request,
-                    "matrix/trainingrecord_form.html",
-                    {
-                        "form": form,
-                        "selected_line_id": (
-                            effective_line_id
-                        ),
-                    },
-                )
-
+        from .services_training_entry import submit_training_batch
+        effective_line_id = request.POST.get("line") or line_id
+        form = TrainingRecordForm(request.POST, user=request.user,
+                                  selected_line_id=effective_line_id)
+        if form.is_valid():
             try:
-                with transaction.atomic():
-                    # --------------------------------------------
-                    # Créer le niveau I en attente
-                    # --------------------------------------------
-                    record = TrainingRecord.objects.create(
-                        employee=employee,
-                        task=task,
-                        level=TrainingLevel.IN_TRAINING,
-                        date=training_date,
-                        trainer=trainer,
-                        approval_status=(
-                            TrainingRecord
-                            .ApprovalStatus
-                            .PENDING
-                        ),
-                    )
-
-                    record.lines.set([line])
-
-                    # --------------------------------------------
-                    # Enregistrer le questionnaire
-                    # --------------------------------------------
-                    save_level_i_questionnaire(
-                        training_record=record,
-                        form=form,
-                        answered_by=request.user,
-                        line=line,
-                    )
-
-                    # --------------------------------------------
-                    # Créer la demande RH
-                    # --------------------------------------------
-                    approval_request = (
-                        TrainingApprovalRequest.objects.create(
-                            employee=employee,
-                            task=task,
-                            requested_level=(
-                                TrainingLevel.IN_TRAINING
-                            ),
-                            requested_by=request.user,
-                            training_date=training_date,
-                            line=line,
-                            training_record=record,
-                            approved=None,
-                        )
-                    )
-
-                    # --------------------------------------------
-                    # Envoyer l'email RH
-                    # --------------------------------------------
-                    form._send_rh_email(
-                        employee=employee,
-                        task=task,
-                        new_level=(
-                            TrainingLevel.IN_TRAINING
-                        ),
-                        days_since_last=0,
-                        training_date=training_date,
-                        request_object=approval_request,
-                        line=line,
-                    )
-
-                    # IMPORTANT :
-                    # ne pas créer ou modifier MatrixEntry ici.
-
-            except Exception as error:
-                messages.error(
-                    request,
-                    (
-                        "❌ Une erreur est survenue pendant "
-                        "la création de la demande RH : "
-                        f"{error}"
-                    ),
-                )
-
-                return render(
-                    request,
-                    "matrix/trainingrecord_form.html",
-                    {
-                        "form": form,
-                        "selected_line_id": (
-                            effective_line_id
-                        ),
-                    },
-                )
-
-            messages.info(
-                request,
-                (
-                    "⏳ Le niveau I et son questionnaire ont "
-                    "été enregistrés. La formation est maintenant "
-                    "en attente de validation RH. Elle apparaîtra "
-                    "dans la matrice après approbation."
-                ),
-            )
-
-            if effective_line_id:
-                return redirect(
-                    f"{reverse('matrix_view')}"
-                    f"?line_id={effective_line_id}"
-                )
-
-            return redirect("matrix_view")
-
-        # ========================================================
-        # ERREURS DU FORMULAIRE
-        # ========================================================
-        has_real_errors = any(
-            error.code != "rh_request_pending"
-            for field_errors
-            in form.errors.as_data().values()
-            for error in field_errors
-        )
-
-        if has_real_errors:
-            messages.error(
-                request,
-                (
-                    "❌ Enregistrement impossible. "
-                    "Merci de corriger les erreurs "
-                    "du formulaire."
-                ),
-            )
-
-        return render(
-            request,
-            "matrix/trainingrecord_form.html",
-            {
-                "form": form,
-                "selected_line_id": effective_line_id,
-            },
-        )
+                submit_training_batch(user=request.user, payloads=[request.POST])
+            except ValidationError as error:
+                form.add_error(None, error)
+            else:
+                messages.info(request, "Formation et questionnaire enregistr?s en attente de validation RH.")
+                return redirect(f"{reverse('matrix_view')}?line_id={effective_line_id}")
+        return render(request, "matrix/trainingrecord_form.html", {
+            "form": form, "selected_line_id": effective_line_id,
+        })
 
     # ============================================================
     # GET
@@ -2080,6 +1748,10 @@ def review_training_request(request, request_id):
         ),
         pk=request_id,
     )
+
+    if not approval_request.employee.is_active:
+        messages.error(request, "Operateur inactif : approbation interdite.")
+        return redirect("rh_training_approvals")
 
     decision = request.POST.get("decision")
 
@@ -2600,13 +2272,14 @@ def review_training_request(request, request_id):
 
 
 @login_required
+@transaction.atomic
 def training_record_update(request, pk):
     """
     ✅ Modification d'un enregistrement.
     Vérifie que l'employé est toujours visible sur la ligne.
     """
     record = get_object_or_404(
-        TrainingRecord, pk=pk, employee__manager=request.user
+        TrainingRecord.objects.select_for_update(), pk=pk, employee__manager=request.user, employee__is_active=True
     )
 
     # ✅ Récupérer la ligne de cet enregistrement
@@ -2622,15 +2295,6 @@ def training_record_update(request, pk):
 
         if form.is_valid():
             record = form.save()
-
-            matrix_entry, created = MatrixEntry.objects.get_or_create(
-                employee=record.employee,
-                task=record.task,
-                defaults={'level': record.level}
-            )
-            if not created:
-                matrix_entry.level = record.level
-                matrix_entry.save()
 
             messages.success(
                 request,
@@ -2672,7 +2336,7 @@ def training_record_update(request, pk):
 def training_record_delete(request, pk):
     """Suppression d'un enregistrement de formation."""
     record = get_object_or_404(
-        TrainingRecord, pk=pk, employee__manager=request.user
+        TrainingRecord, pk=pk, employee__manager=request.user, employee__is_active=True
     )
 
     if request.method == "POST":
@@ -2701,12 +2365,15 @@ def training_record_delete(request, pk):
         {"record": record}
     )
 
-@superuser_required
+@rh_required
 @login_required
 def employee_list_rh(request):
     query = request.GET.get('q', '').strip()
 
+    status = request.GET.get('status', 'active')
     employees = Employee.objects.all().select_related('line')
+    if status in ('active', 'inactive'):
+        employees = employees.filter(is_active=(status == 'active'))
 
     if query:
         employees = employees.filter(
@@ -2783,6 +2450,7 @@ def employee_list_rh(request):
         employees_with_stats.append(employee)
 
     return render(request, 'matrix/employee_list_rh.html', {
+        'status': status,
         'employees': employees_with_stats,
         'query': query,
     })
@@ -3085,47 +2753,34 @@ def line_delete(request, pk):
 
 @login_required
 def get_tasks_by_employee(request):
-    """
-    API pour récupérer les tâches selon l'employé OU la ligne
-    Accepte : employee_id OU line_id
-    """
+    """Tâches accessibles selon les mêmes périmètres que TrainingRecordForm."""
     employee_id = request.GET.get('employee_id')
     line_id = request.GET.get('line_id')
-    
-    tasks = []
-    
-    # ═══════════════════════════════════════════════════════════════════
-    # Priorité 1 : Si on a un line_id direct, l'utiliser
-    # ═══════════════════════════════════════════════════════════════════
-    if line_id:
-        try:
-            tasks = Task.objects.filter(lines__id=line_id).order_by('order', 'task_number').values(
-                'id', 'title', 'code', 'task_number'
-            )
-            return JsonResponse({'tasks': list(tasks)})
-        except Exception as e:
-            return JsonResponse({'tasks': [], 'error': str(e)})
-    
-    # ═══════════════════════════════════════════════════════════════════
-    # Priorité 2 : Si on a un employee_id, récupérer sa ligne
-    # ═══════════════════════════════════════════════════════════════════
+    if not employee_id and not line_id:
+        return JsonResponse({'tasks': []})
+    try:
+        employee_id = int(employee_id) if employee_id else None
+        line_id = int(line_id) if line_id else None
+    except (ValueError, TypeError):
+        return JsonResponse({'tasks': [], 'error': 'Identifiant invalide.'}, status=400)
+
+    form = TrainingRecordForm(user=request.user)
+    employee = None
     if employee_id:
-        try:
-            employee = Employee.objects.select_related('line').get(pk=employee_id)
-            
-            if employee.line:
-                tasks = Task.objects.filter(lines=employee.line).order_by('order', 'task_number').values(
-                    'id', 'title', 'code', 'task_number'
-                )
-                return JsonResponse({'tasks': list(tasks)})
-            else:
+        employee = form.fields['employee'].queryset.filter(pk=employee_id).first()
+        if employee is None:
+            return JsonResponse({'tasks': [], 'error': 'Opérateur non autorisé.'}, status=403)
+        if line_id is None:
+            line_id = employee.line_id
+            if line_id is None:
                 return JsonResponse({'tasks': [], 'message': 'Employé sans ligne assignée'})
-                
-        except Employee.DoesNotExist:
-            return JsonResponse({'tasks': [], 'error': 'Employé non trouvé'})
-    
-    # Aucun paramètre fourni
-    return JsonResponse({'tasks': []})
+    line = form.fields['line'].queryset.filter(pk=line_id).first()
+    if line is None or (employee and not employee.visible_lines.filter(pk=line.pk).exists()):
+        return JsonResponse({'tasks': [], 'error': 'Ligne de formation non autorisée.'}, status=403)
+    tasks = Task.objects.filter(lines=line).order_by('order', 'task_number').values(
+        'id', 'title', 'code', 'task_number'
+    )
+    return JsonResponse({'tasks': list(tasks)})
 
 
 @login_required
@@ -3155,11 +2810,11 @@ def line_detail(request, line_id):
         leader_employee = None
         if hasattr(leader, 'employee_profile'):
             try:
-                leader_employee = leader.employee_profile
+                leader_employee = (leader.employee_profile if leader.employee_profile.is_active else None)
             except Exception:
                 pass
         if not leader_employee:
-            leader_employee = Employee.objects.filter(
+            leader_employee = Employee.active_objects.filter(
                 Q(first_name__iexact=leader.first_name,
                   last_name__iexact=leader.last_name) |
                 Q(matricule__iexact=leader.username)
@@ -3175,14 +2830,14 @@ def line_detail(request, line_id):
     # ✅ DEMANDES D'APPROBATION GLOBALES POUR CETTE LIGNE
     # ═══════════════════════════════════════════════════════════════════
     all_employee_for_line_ids = list(
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             visible_lines=line,
             manager__in=team_leaders
         ).values_list('id', flat=True)
     )
 
     # Demandes avec ligne explicite
-    global_requests_on_line = TrainingApprovalRequest.objects.filter(
+    global_requests_on_line = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         employee_id__in=all_employee_for_line_ids,
         task__in=tasks,
         approved__isnull=True,
@@ -3190,7 +2845,7 @@ def line_detail(request, line_id):
     ).select_related('employee', 'task', 'line')
 
     # Demandes sans ligne (fallback : ligne principale = cette ligne)
-    global_requests_no_line = TrainingApprovalRequest.objects.filter(
+    global_requests_no_line = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         employee_id__in=all_employee_for_line_ids,
         task__in=tasks,
         approved__isnull=True,
@@ -3215,7 +2870,7 @@ def line_detail(request, line_id):
     for leader in team_leaders:
         leader_employee = team_leader_employees.get(leader.id)
 
-        leader_operators_qs = Employee.objects.filter(
+        leader_operators_qs = Employee.active_objects.filter(
             visible_lines=line,
             manager=leader
         ).exclude(
@@ -3230,7 +2885,7 @@ def line_detail(request, line_id):
 
         employee_ids = [e.id for e in leader_employees]
 
-        records = TrainingRecord.objects.filter(
+        records = TrainingRecord.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task__in=tasks,
             lines=line
@@ -3246,14 +2901,14 @@ def line_detail(request, line_id):
         # ✅ Approbations filtrées pour ce chef
         leader_emp_ids = [e.id for e in leader_employees]
 
-        leader_requests_on_line = TrainingApprovalRequest.objects.filter(
+        leader_requests_on_line = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=leader_emp_ids,
             task__in=tasks,
             approved__isnull=True,
             line=line                      # ✅ FILTRE PAR LIGNE
         ).select_related('employee', 'task')
 
-        leader_requests_no_line = TrainingApprovalRequest.objects.filter(
+        leader_requests_no_line = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=leader_emp_ids,
             task__in=tasks,
             approved__isnull=True,
@@ -3308,7 +2963,7 @@ def line_detail(request, line_id):
             if total_cells > 0 else 0
         )
 
-        multiline_count = Employee.objects.filter(
+        multiline_count = Employee.active_objects.filter(
             visible_lines=line, manager=leader
         ).exclude(
             id__in=leader_employee_ids
@@ -3332,7 +2987,7 @@ def line_detail(request, line_id):
     # ═══════════════════════════════════════════════════════════════════
     # MATRICE GLOBALE
     # ═══════════════════════════════════════════════════════════════════
-    all_operators_qs = Employee.objects.filter(
+    all_operators_qs = Employee.active_objects.filter(
         visible_lines=line,
         manager__in=team_leaders
     ).exclude(
@@ -3347,7 +3002,7 @@ def line_detail(request, line_id):
 
     all_employee_ids = [e.id for e in all_employees]
 
-    all_records = TrainingRecord.objects.filter(
+    all_records = TrainingRecord.objects.filter(employee__is_active=True).filter(
         employee_id__in=all_employee_ids,
         task__in=tasks,
         lines=line
@@ -3402,7 +3057,7 @@ def line_detail(request, line_id):
         if global_total_cells > 0 else 0
     )
 
-    multiline_operators = Employee.objects.filter(
+    multiline_operators = Employee.active_objects.filter(
         visible_lines=line,
         manager__in=team_leaders
     ).exclude(
@@ -3411,7 +3066,7 @@ def line_detail(request, line_id):
         vl_count=Count('visible_lines')
     ).filter(vl_count__gte=2)
 
-    secondary_line_operators = Employee.objects.filter(
+    secondary_line_operators = Employee.active_objects.filter(
         visible_lines=line,
         manager__in=team_leaders
     ).exclude(
@@ -3480,7 +3135,7 @@ def rh_training_approvals(request):
         )
 
     # ✅ MODIFICATION : Exclure les niveaux I
-    pending = TrainingApprovalRequest.objects.filter(
+    pending = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).exclude(
         requested_level=TrainingLevel.IN_TRAINING  # ← Nouvelle exclusion
@@ -3497,7 +3152,7 @@ def rh_training_approvals(request):
             messages.error(request, "❌ Requête invalide.")
             return redirect("rh_training_approvals")
 
-        req = get_object_or_404(TrainingApprovalRequest, pk=req_id)
+        req = get_object_or_404(TrainingApprovalRequest.objects.filter(employee__is_active=True), pk=req_id)
 
         if req.approved is not None:
             messages.warning(
@@ -3631,7 +3286,7 @@ def rh_training_approvals(request):
         })
 
     # ✅ Compteur pour la sidebar (badges de notification)
-    count_pending_i = TrainingApprovalRequest.objects.filter(
+    count_pending_i = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True,
         requested_level=TrainingLevel.IN_TRAINING
     ).count()
@@ -3673,7 +3328,7 @@ def rh_level_i_approvals(request):
             return redirect("rh_level_i_approvals")
 
         req = get_object_or_404(
-            TrainingApprovalRequest,
+            TrainingApprovalRequest.objects.filter(employee__is_active=True),
             pk=req_id,
             requested_level=TrainingLevel.IN_TRAINING  # ← Sécurité
         )
@@ -3769,7 +3424,7 @@ def rh_level_i_approvals(request):
         return redirect("rh_level_i_approvals")
 
     # ── GET : Récupération des demandes Niveau I ────────────────────
-    pending = TrainingApprovalRequest.objects.filter(
+    pending = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True,
         requested_level=TrainingLevel.IN_TRAINING  # ← Uniquement Niveau I
     ).select_related(
@@ -3837,7 +3492,7 @@ def rh_level_i_approvals(request):
         })
 
     # Compteur pour la sidebar
-    count_pending_lu = TrainingApprovalRequest.objects.filter(
+    count_pending_lu = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).exclude(
         requested_level=TrainingLevel.IN_TRAINING
@@ -3934,7 +3589,7 @@ def rh_dashboard(request):
 
     # Employés avec visible_lines
     employees_with_lines = list(
-        Employee.objects.prefetch_related(
+        Employee.active_objects.prefetch_related(
             'visible_lines'
         ).select_related('line', 'manager').all()
     )
@@ -3978,7 +3633,7 @@ def rh_dashboard(request):
 
     # ✅ Records avec leurs lignes (ManyToMany)
     all_records_with_lines = list(
-        TrainingRecord.objects.select_related(
+        TrainingRecord.objects.filter(employee__is_active=True).select_related(
             'employee', 'employee__line',
             'employee__manager', 'task', 'trainer'
         ).prefetch_related('lines').all()
@@ -4368,7 +4023,7 @@ def rh_dashboard(request):
 
     # Demandes en attente
     pending_reqs = list(
-        RequalificationApprovalRequest.objects.filter(
+        RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
             approved__isnull=True
         ).select_related('line')
     )
@@ -4380,7 +4035,7 @@ def rh_dashboard(request):
 
     # Requalifications récentes
     recent_requalif_qs = list(
-        RequalificationRecord.objects.filter(
+        RequalificationRecord.objects.filter(employee__is_active=True).filter(
             requalification_date__gte=threshold_date
         ).values_list('employee_id', 'task_id', 'line_id')
     )
@@ -4508,7 +4163,7 @@ def rh_dashboard(request):
             })
 
     pending_requalification_requests = list(
-        RequalificationApprovalRequest.objects.filter(
+        RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
             approved__isnull=True
         ).select_related(
             'employee', 'task', 'line', 'requested_by'
@@ -4517,13 +4172,13 @@ def rh_dashboard(request):
     pending_requalification_count = len(pending_reqs)
 
     recent_requalifications = list(
-        RequalificationRecord.objects.select_related(
+        RequalificationRecord.objects.filter(employee__is_active=True).select_related(
             'employee', 'task', 'line', 'evaluated_by'
         ).order_by('-requalification_date')[:10]
     )
 
     requalified_employees = list(
-        RequalificationRecord.objects.select_related(
+        RequalificationRecord.objects.filter(employee__is_active=True).select_related(
             'employee', 'task', 'line', 'evaluated_by'
         ).order_by('-requalification_date')
     )
@@ -5342,22 +4997,22 @@ def rh_dashboard(request):
     # ══════════════════════════════════════════════════════════════════
 
     pending_requests = list(
-        TrainingApprovalRequest.objects.filter(
+        TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             approved__isnull=True
         ).select_related('employee', 'task')
         .order_by('-date_requested')[:10]
     )
 
-    pending_count = TrainingApprovalRequest.objects.filter(
+    pending_count = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).count()
 
-    approved_this_month = TrainingApprovalRequest.objects.filter(
+    approved_this_month = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved=True,
         reviewed_at__gte=current_month_start,
     ).count()
 
-    rejected_this_month = TrainingApprovalRequest.objects.filter(
+    rejected_this_month = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved=False,
         reviewed_at__gte=current_month_start,
     ).count()
@@ -5628,13 +5283,15 @@ def rh_dashboard(request):
 
 
 @login_required
+@user_passes_test(is_rh_user)
+@transaction.atomic
 def transfer_employee_view(request, employee_id=None):
-    employee = get_object_or_404(Employee, id=employee_id) if employee_id else None
+    employee = get_object_or_404(Employee.active_objects, id=employee_id) if employee_id else None
 
     if request.method == "POST":
         form = EmployeeTransferForm(request.POST)
         if form.is_valid():
-            employee = form.cleaned_data['employee']
+            employee = Employee.active_objects.select_for_update().get(pk=form.cleaned_data['employee'].pk)
             new_line = form.cleaned_data['new_line']
             reason = form.cleaned_data.get('reason', '')
             
@@ -5643,6 +5300,36 @@ def transfer_employee_view(request, employee_id=None):
 
             old_line = employee.line
             old_manager = employee.manager
+
+            team_leaders = new_line.team_leaders.all()
+            selected_manager = team_leaders.first()
+            if selected_team_leader_id:
+                selected_manager = (
+                    team_leaders.filter(pk=selected_team_leader_id).first()
+                    if selected_team_leader_id.isdecimal() else None
+                )
+                if selected_manager is None:
+                    messages.error(request, "Chef destinataire invalide pour cette ligne.")
+                    return redirect("transfer_employee")
+            elif old_line == new_line:
+                messages.error(request, "Veuillez sélectionner le chef destinataire.")
+                return redirect("transfer_employee")
+            if selected_manager is not None and selected_manager == old_manager:
+                messages.error(request, "Le chef destinataire est déjà responsable de cet opérateur.")
+                return redirect("transfer_employee")
+
+            if old_line == new_line:
+                employee.manager = selected_manager
+                employee.save(update_fields=["manager"])
+                # Garder une trace RH sans créer un faux changement de ligne.
+                LineTransferApprovalRequest.objects.create(
+                    employee=employee, from_line=old_line, to_line=new_line,
+                    new_manager=selected_manager, reason=reason,
+                    requested_by=request.user, approved=True,
+                    decision_by=request.user, decision_date=timezone.now(),
+                )
+                messages.success(request, "Responsable de l'opérateur mis à jour.")
+                return redirect("transfer_employee")
 
             if old_line != new_line:
                 employee._line_transfer_info = {
@@ -5656,28 +5343,7 @@ def transfer_employee_view(request, employee_id=None):
             employee.line = new_line
             
             # ✅ Gestion du chef d'équipe selon le choix
-            if hasattr(new_line, 'team_leaders'):
-                team_leaders = new_line.team_leaders.all()
-                
-                if selected_team_leader_id:
-                    # Chef d'équipe spécifiquement sélectionné par l'utilisateur
-                    try:
-                        from django.contrib.auth import get_user_model
-                        User = get_user_model()
-                        selected_manager = User.objects.get(id=selected_team_leader_id)
-                        # Vérifier que ce manager appartient bien à cette ligne
-                        if selected_manager in team_leaders:
-                            employee.manager = selected_manager
-                        else:
-                            employee.manager = team_leaders.first()
-                    except User.DoesNotExist:
-                        employee.manager = team_leaders.first()
-                else:
-                    # Un seul chef ou aucun - assignation automatique
-                    employee.manager = team_leaders.first()
-            else:
-                employee.manager = None
-            
+            employee.manager = selected_manager
             employee.save()
 
             new_tasks = Task.objects.filter(lines=new_line)
@@ -5703,7 +5369,7 @@ def transfer_employee_view(request, employee_id=None):
         form = EmployeeTransferForm(initial={'employee': employee} if employee else {})
 
     employees_data = []
-    employees_queryset = Employee.objects.select_related('line', 'manager').all()
+    employees_queryset = Employee.active_objects.select_related('line', 'manager').all()
     
     for emp in employees_queryset:
         employees_data.append({
@@ -5782,6 +5448,8 @@ def get_employee_by_matricule(request):
     # ✅ Vérifier si déjà un opérateur actif
     try:
         emp = Employee.objects.get(matricule=matricule)
+        if not emp.is_active:
+            return JsonResponse({'found': False, 'error': 'Opérateur inactif : réactivation RH requise.'}, status=400)
 
         # Déjà assigné à ce chef
         if emp.manager == request.user:
@@ -5857,10 +5525,10 @@ def rh_employee_register(request):
 
                     # ✅ Vérifier dans PendingEmployee ET Employee
                     already_pending  = PendingEmployee.objects.filter(
-                        matricule=emp_data['matricule']
+                        matricule__iexact=emp_data['matricule']
                     ).exists()
                     already_employee = Employee.objects.filter(
-                        matricule=emp_data['matricule']
+                        matricule__iexact=emp_data['matricule']
                     ).exists()
 
                     if already_pending or already_employee:
@@ -6092,7 +5760,7 @@ def rh_employee_create(request):
 
 
 
-@login_required
+@rh_required
 def rh_employee_update(request, pk):
     """Modifier un employé existant"""
     
@@ -6122,13 +5790,14 @@ def rh_employee_update(request, pk):
         if form.is_valid():
             employee = form.save(commit=False)
             employee.manager = form.cleaned_data.get('manager')
-            employee.save()
+            try:
+                employee.save()
+            except ValidationError as exc:
+                form.add_error(None, exc)
+            else:
+                messages.success(request, f"Les informations de {employee} ont été mises à jour.")
+                return redirect("employee_list_rh")
             
-            messages.success(
-                request, 
-                f"✅ Les informations de {employee.first_name} {employee.last_name} ont été mises à jour."
-            )
-            return redirect("employee_list_rh")
     else:
         form = EmployeeFormRH(instance=employee)
     
@@ -6145,20 +5814,12 @@ def rh_employee_update(request, pk):
     })
 
 
-@login_required
+@rh_required
+@require_POST
 def rh_employee_delete(request, pk):
-    employee = get_object_or_404(Employee, pk=pk)
-    
-    employee_name = f"{employee.first_name} {employee.last_name}"
-    employee_matricule = employee.matricule
-    employee_line = employee.line.name if employee.line else "N/A"
-    
-    employee.delete()
-    
-    messages.success(
-        request, 
-        f"L'employé {employee_name} (Matricule: {employee_matricule}) a été supprimé de la ligne {employee_line}."
-    )
+    get_object_or_404(Employee, pk=pk)
+    employee = set_employee_status(employee_id=pk, user=request.user, is_active=False)
+    messages.success(request, f"{employee} désactivé. Historique conservé.")
     return redirect("employee_list_rh")
 
 
@@ -6205,13 +5866,13 @@ def export_dashboard_excel(request):
     
     kpis = [
         ("Indicateur", "Valeur"),
-        ("Total Employés", Employee.objects.count()),
+        ("Total Employés", Employee.active_objects.count()),
         ("Total Tâches", Task.objects.count()),
-        ("Total Formations", TrainingRecord.objects.count()),
-        ("Formations Niveau I", TrainingRecord.objects.filter(level=TrainingLevel.IN_TRAINING).count()),
-        ("Formations Niveau L", TrainingRecord.objects.filter(level=TrainingLevel.SUPERVISED).count()),
-        ("Formations Niveau U", TrainingRecord.objects.filter(level=TrainingLevel.TRAINER).count()),
-        ("Formateurs Uniques", TrainingRecord.objects.filter(level=TrainingLevel.TRAINER).values('employee').distinct().count()),
+        ("Total Formations", TrainingRecord.objects.filter(employee__is_active=True).count()),
+        ("Formations Niveau I", TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.IN_TRAINING).count()),
+        ("Formations Niveau L", TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.SUPERVISED).count()),
+        ("Formations Niveau U", TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.TRAINER).count()),
+        ("Formateurs Uniques", TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.TRAINER).values('employee').distinct().count()),
         ("Lignes de Production", ProductionLine.objects.count()),
     ]
     
@@ -6235,12 +5896,12 @@ def export_dashboard_excel(request):
     
     row = 2
     for line in ProductionLine.objects.all():
-        emp_count = Employee.objects.filter(line=line).count()
+        emp_count = Employee.active_objects.filter(line=line).count()
         tasks = Task.objects.filter(lines=line).distinct()
         task_count = tasks.count()
         
-        line_emps = Employee.objects.filter(line=line)
-        line_records = TrainingRecord.objects.filter(employee__in=line_emps, task__in=tasks)
+        line_emps = Employee.active_objects.filter(line=line)
+        line_records = TrainingRecord.objects.filter(employee__is_active=True).filter(employee__in=line_emps, task__in=tasks)
         
         i_count = line_records.filter(level=TrainingLevel.IN_TRAINING).count()
         l_count = line_records.filter(level=TrainingLevel.SUPERVISED).count()
@@ -6272,10 +5933,10 @@ def export_dashboard_excel(request):
         cell.font = header_font
         cell.fill = header_fill
     
-    total_employees = Employee.objects.count()
+    total_employees = Employee.active_objects.count()
     row = 2
     for task in Task.objects.all().order_by('code'):
-        records = TrainingRecord.objects.filter(task=task)
+        records = TrainingRecord.objects.filter(employee__is_active=True).filter(task=task)
         i_count = records.filter(level=TrainingLevel.IN_TRAINING).values('employee').distinct().count()
         l_count = records.filter(level=TrainingLevel.SUPERVISED).values('employee').distinct().count()
         u_count = records.filter(level=TrainingLevel.TRAINER).values('employee').distinct().count()
@@ -6316,8 +5977,8 @@ def export_dashboard_excel(request):
         cell.fill = header_fill
     
     row = 2
-    for emp in Employee.objects.select_related('line', 'manager').all():
-        records = TrainingRecord.objects.filter(employee=emp)
+    for emp in Employee.active_objects.select_related('line', 'manager').all():
+        records = TrainingRecord.objects.filter(employee__is_active=True).filter(employee=emp)
         i_count = records.filter(level=TrainingLevel.IN_TRAINING).values('task').distinct().count()
         l_count = records.filter(level=TrainingLevel.SUPERVISED).values('task').distinct().count()
         u_count = records.filter(level=TrainingLevel.TRAINER).values('task').distinct().count()
@@ -6398,12 +6059,12 @@ def export_dashboard_pdf(request):
     
     kpi_data = [
         ["Indicateur", "Valeur", "Indicateur", "Valeur"],
-        ["Total Employés", str(Employee.objects.count()), "Total Tâches", str(Task.objects.count())],
-        ["Total Formations", str(TrainingRecord.objects.count()), "Lignes", str(ProductionLine.objects.count())],
-        ["Niveau I", str(TrainingRecord.objects.filter(level=TrainingLevel.IN_TRAINING).count()),
-         "Niveau L", str(TrainingRecord.objects.filter(level=TrainingLevel.SUPERVISED).count())],
-        ["Niveau U", str(TrainingRecord.objects.filter(level=TrainingLevel.TRAINER).count()),
-         "Formateurs", str(TrainingRecord.objects.filter(level=TrainingLevel.TRAINER).values('employee').distinct().count())],
+        ["Total Employés", str(Employee.active_objects.count()), "Total Tâches", str(Task.objects.count())],
+        ["Total Formations", str(TrainingRecord.objects.filter(employee__is_active=True).count()), "Lignes", str(ProductionLine.objects.count())],
+        ["Niveau I", str(TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.IN_TRAINING).count()),
+         "Niveau L", str(TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.SUPERVISED).count())],
+        ["Niveau U", str(TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.TRAINER).count()),
+         "Formateurs", str(TrainingRecord.objects.filter(employee__is_active=True).filter(level=TrainingLevel.TRAINER).values('employee').distinct().count())],
     ]
     
     kpi_table = Table(kpi_data, colWidths=[4*cm, 3*cm, 4*cm, 3*cm])
@@ -6424,10 +6085,10 @@ def export_dashboard_pdf(request):
     
     line_data = [["Code", "Nom", "Employés", "Tâches", "I", "L", "U"]]
     for line in ProductionLine.objects.all()[:10]:
-        emp_count = Employee.objects.filter(line=line).count()
+        emp_count = Employee.active_objects.filter(line=line).count()
         tasks = Task.objects.filter(lines=line).distinct()
-        line_emps = Employee.objects.filter(line=line)
-        line_records = TrainingRecord.objects.filter(employee__in=line_emps, task__in=tasks)
+        line_emps = Employee.active_objects.filter(line=line)
+        line_records = TrainingRecord.objects.filter(employee__is_active=True).filter(employee__in=line_emps, task__in=tasks)
         
         line_data.append([
             line.code,
@@ -6493,7 +6154,7 @@ def _requalification_form_page(request, form=None):
     # ══════════════════════════════════════════════════════════════════
     # NOTIFICATIONS : Décisions RH pour ce chef d'équipe
     # ══════════════════════════════════════════════════════════════════
-    my_decided = RequalificationApprovalRequest.objects.filter(
+    my_decided = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         requested_by=user,
         approved__isnull=False,
         notification_seen=False
@@ -6530,7 +6191,7 @@ def _requalification_form_page(request, form=None):
     # ══════════════════════════════════════════════════════════════════
     # DEMANDES EN ATTENTE pour ce chef
     # ══════════════════════════════════════════════════════════════════
-    pending_requests = RequalificationApprovalRequest.objects.filter(
+    pending_requests = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         requested_by=user,
         approved__isnull=True
     ).select_related('employee', 'task', 'line').order_by('-date_requested')
@@ -6562,13 +6223,13 @@ def _requalification_form_page(request, form=None):
     # Un opérateur visible sur X, Y, Z doit apparaître dans les 3
     # ══════════════════════════════════════════════════════════════════
     if is_rh:
-        employees = Employee.objects.filter(
+        employees = Employee.active_objects.filter(
             visible_lines__in=filtered_lines
         ).distinct().select_related(
             'line', 'manager'
         ).order_by('last_name', 'first_name')
     else:
-        employees = Employee.objects.filter(
+        employees = Employee.active_objects.filter(
             manager=user,
             visible_lines__in=filtered_lines
         ).distinct().select_related(
@@ -6579,7 +6240,7 @@ def _requalification_form_page(request, form=None):
     # Pré-charger les demandes en attente
     # ══════════════════════════════════════════════════════════════════
     pending_pairs = set()
-    for req in RequalificationApprovalRequest.objects.filter(
+    for req in RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).select_related('line'):
         pending_pairs.add((req.employee_id, req.task_id, req.line_id))
@@ -6600,7 +6261,7 @@ def _requalification_form_page(request, form=None):
         for line in emp_visible_lines:
 
             # ── Dernière formation de l'employé SUR CETTE LIGNE ──────
-            last_record = TrainingRecord.objects.filter(
+            last_record = TrainingRecord.objects.filter(employee__is_active=True).filter(
                 employee=emp,
                 lines=line,              # ← filtre par ligne
             ).select_related('task').order_by('-date').first()
@@ -6618,7 +6279,7 @@ def _requalification_form_page(request, form=None):
             days_since = (today - last_record.date).days
 
             # ── Requalification récente SUR CETTE LIGNE ──────────────
-            recent_requalif = RequalificationRecord.objects.filter(
+            recent_requalif = RequalificationRecord.objects.filter(employee__is_active=True).filter(
                 employee=emp,
                 line=line,               # ← filtre par ligne
                 requalification_date__gte=threshold_date
@@ -6683,7 +6344,7 @@ def _requalification_form_page(request, form=None):
             tasks_with_levels = []
             for task in emp_tasks:
                 # Dernier record SUR CETTE LIGNE
-                last_rec = TrainingRecord.objects.filter(
+                last_rec = TrainingRecord.objects.filter(employee__is_active=True).filter(
                     employee=emp,
                     task=task,
                     lines=line,          # ← filtre par ligne
@@ -6736,19 +6397,19 @@ def _requalification_form_page(request, form=None):
     # HISTORIQUE des requalifications
     # ══════════════════════════════════════════════════════════════════
     if is_rh:
-        recent_requalifications = RequalificationRecord.objects.all(
+        recent_requalifications = RequalificationRecord.objects.filter(employee__is_active=True).all(
         ).select_related(
             'employee', 'task', 'line', 'evaluated_by'
         ).order_by('-requalification_date')[:20]
     else:
-        recent_requalifications = RequalificationRecord.objects.filter(
+        recent_requalifications = RequalificationRecord.objects.filter(employee__is_active=True).filter(
             evaluated_by=user
         ).select_related(
             'employee', 'task', 'line', 'evaluated_by'
         ).order_by('-requalification_date')[:10]
 
     if not is_rh:
-        my_processed_requests = RequalificationApprovalRequest.objects.filter(
+        my_processed_requests = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
             requested_by=user,
             approved__isnull=False
         ).select_related(
@@ -6802,7 +6463,7 @@ def process_requalification(request):
     if request.method != 'POST':
         return redirect('employees_to_requalify')
     # Resolve object authorization before parsing/validating the uploaded image.
-    employees = Employee.objects.all()
+    employees = Employee.active_objects.all()
     if not (request.user.is_superuser or request.user.groups.filter(name="RH").exists()):
         employees = employees.filter(manager=request.user)
     employee_id = request.POST.get('employee_id', '')
@@ -6837,7 +6498,7 @@ def rh_requalification_approvals(request):
         return redirect('matrix_view')
 
     pending = RequalificationApprovalRequest.objects.filter(
-        approved__isnull=True
+        approved__isnull=True, employee__is_active=True,
     ).select_related(
         'employee', 'task', 'line', 'requested_by'
     ).order_by("-date_requested")
@@ -6911,7 +6572,7 @@ def get_employee_tasks(request):
         return JsonResponse({'tasks': [], 'lines': [], 'line': None})
 
     try:
-        employee = Employee.objects.select_related('line').prefetch_related(
+        employee = Employee.active_objects.select_related('line').prefetch_related(
             'visible_lines'
         ).get(id=employee_id)
     except Employee.DoesNotExist:
@@ -7128,7 +6789,7 @@ def rh_employees_to_requalify(request):
     # ══════════════════════════════════════════════════════════════════
     # NOTIFICATIONS : Décisions RH pour ce chef d'équipe
     # ══════════════════════════════════════════════════════════════════
-    my_decided = RequalificationApprovalRequest.objects.filter(
+    my_decided = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         requested_by=user,
         approved__isnull=False,
         notification_seen=False
@@ -7165,7 +6826,7 @@ def rh_employees_to_requalify(request):
     # ══════════════════════════════════════════════════════════════════
     # DEMANDES EN ATTENTE pour ce chef
     # ══════════════════════════════════════════════════════════════════
-    pending_requests = RequalificationApprovalRequest.objects.filter(
+    pending_requests = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         requested_by=user,
         approved__isnull=True
     ).select_related(
@@ -7198,13 +6859,13 @@ def rh_employees_to_requalify(request):
     # EMPLOYÉS via visible_lines
     # ══════════════════════════════════════════════════════════════════
     if is_rh:
-        employees = Employee.objects.filter(
+        employees = Employee.active_objects.filter(
             visible_lines__in=filtered_lines
         ).distinct().select_related(
             'line', 'manager'
         ).order_by('last_name', 'first_name')
     else:
-        employees = Employee.objects.filter(
+        employees = Employee.active_objects.filter(
             manager=user,
             visible_lines__in=filtered_lines
         ).distinct().select_related(
@@ -7215,7 +6876,7 @@ def rh_employees_to_requalify(request):
     # PRÉ-CHARGER les demandes en attente
     # ══════════════════════════════════════════════════════════════════
     pending_pairs = set()
-    for req in RequalificationApprovalRequest.objects.filter(
+    for req in RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).select_related('line'):
         pending_pairs.add((req.employee_id, req.task_id, req.line_id))
@@ -7238,7 +6899,7 @@ def rh_employees_to_requalify(request):
         for line in emp_visible_lines:
 
             # ── Dernière formation SUR CETTE LIGNE ───────────────────
-            last_record = TrainingRecord.objects.filter(
+            last_record = TrainingRecord.objects.filter(employee__is_active=True).filter(
                 employee=emp,
                 lines=line,
             ).select_related('task').order_by('-date').first()
@@ -7253,7 +6914,7 @@ def rh_employees_to_requalify(request):
             days_since = (today - last_record.date).days
 
             # ── Requalification récente SUR CETTE LIGNE ───────────────
-            recent_requalif = RequalificationRecord.objects.filter(
+            recent_requalif = RequalificationRecord.objects.filter(employee__is_active=True).filter(
                 employee=emp,
                 line=line,
                 requalification_date__gte=threshold_date,
@@ -7341,7 +7002,7 @@ def rh_employees_to_requalify(request):
 
             tasks_with_levels = []
             for task in emp_tasks:
-                last_rec = TrainingRecord.objects.filter(
+                last_rec = TrainingRecord.objects.filter(employee__is_active=True).filter(
                     employee=emp,
                     task=task,
                     lines=line,
@@ -7394,19 +7055,19 @@ def rh_employees_to_requalify(request):
     # HISTORIQUE des requalifications
     # ══════════════════════════════════════════════════════════════════
     if is_rh:
-        recent_requalifications = RequalificationRecord.objects.all(
+        recent_requalifications = RequalificationRecord.objects.filter(employee__is_active=True).all(
         ).select_related(
             'employee', 'task', 'line', 'evaluated_by', 'approval_request'
         ).order_by('-requalification_date')[:20]
     else:
-        recent_requalifications = RequalificationRecord.objects.filter(
+        recent_requalifications = RequalificationRecord.objects.filter(employee__is_active=True).filter(
             evaluated_by=user
         ).select_related(
             'employee', 'task', 'line', 'evaluated_by', 'approval_request'
         ).order_by('-requalification_date')[:10]
 
     if not is_rh:
-        my_processed_requests = RequalificationApprovalRequest.objects.filter(
+        my_processed_requests = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
             requested_by=user,
             approved__isnull=False
         ).select_related(
@@ -7519,7 +7180,7 @@ def rh_requalify_team_leader(request):
     for tl_user in team_leader_users:
 
         # ── Trouver l'employé lié à ce chef ───────────────────────
-        leader_emp = Employee.objects.filter(user=tl_user).first()
+        leader_emp = Employee.active_objects.filter(user=tl_user).first()
 
         if not leader_emp:
             continue
@@ -7594,7 +7255,7 @@ def rh_requalify_team_leader(request):
     # ── Historique récent ─────────────────────────────────────────
     # ✅ Récupère tous les employés liés à un user chef d'équipe
     # sans dépendre de leaders_data
-    all_leader_employees = Employee.objects.filter(
+    all_leader_employees = Employee.active_objects.filter(
         user__managed_lines__isnull=False
     ).distinct()
 
@@ -7650,6 +7311,9 @@ def rh_requalify_team_leader(request):
         } for line_data in item['lines_to_requalify']],
     } for item in leaders_data]
     context = {
+        "show_leader_historical_bulk": (getattr(settings, "ENABLE_HISTORICAL_BULK_LEADER_TRAINING", False)
+                                         and can_manage_leader_training(request.user)),
+
         'leaders_lines_data': leaders_lines_data,
         'form': form,
         'selected_employee': form.cleaned_data.get('employee_id') if form.is_bound else None,
@@ -7753,12 +7417,12 @@ def export_matrice_excel(request):
 
             if hasattr(current_user, 'employee_profile'):
                 try:
-                    team_leader_employee = current_user.employee_profile
+                    team_leader_employee = (current_user.employee_profile if current_user.employee_profile.is_active else None)
                 except Exception:
                     pass
 
             if not team_leader_employee:
-                team_leader_employee = Employee.objects.filter(
+                team_leader_employee = Employee.active_objects.filter(
                     Q(first_name__iexact=current_user.first_name,
                       last_name__iexact=current_user.last_name) |
                     Q(matricule__iexact=current_user.username)
@@ -7789,7 +7453,7 @@ def export_matrice_excel(request):
     ).distinct().values_list('id', flat=True)
 
     leader_employee_ids = set(
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             user_id__in=team_leader_user_ids
         ).values_list('id', flat=True)
     )
@@ -7799,7 +7463,7 @@ def export_matrice_excel(request):
     # ═══════════════════════════════════════════════════════
     if production_line:
         if is_team_leader:
-            operators_qs = Employee.objects.filter(
+            operators_qs = Employee.active_objects.filter(
                 visible_lines=production_line,
                 manager=current_user          # ✅ filtre par chef
             ).exclude(
@@ -7824,11 +7488,11 @@ def export_matrice_excel(request):
                 leader_emp = None
                 if hasattr(leader, 'employee_profile'):
                     try:
-                        leader_emp = leader.employee_profile
+                        leader_emp = (leader.employee_profile if leader.employee_profile.is_active else None)
                     except Exception:
                         pass
                 if not leader_emp:
-                    leader_emp = Employee.objects.filter(
+                    leader_emp = Employee.active_objects.filter(
                         Q(first_name__iexact=leader.first_name,
                           last_name__iexact=leader.last_name) |
                         Q(matricule__iexact=leader.username)
@@ -7838,7 +7502,7 @@ def export_matrice_excel(request):
                     employees_list.append(leader_emp)
                     seen_ids.add(leader_emp.id)
 
-                leader_operators = Employee.objects.filter(
+                leader_operators = Employee.active_objects.filter(
                     visible_lines=production_line,
                     manager=leader            # ✅ filtre par chef
                 ).exclude(
@@ -7854,13 +7518,13 @@ def export_matrice_excel(request):
     else:
         if current_user.is_superuser:
             employees_list = list(
-                Employee.objects.all()
+                Employee.active_objects.all()
                 .select_related('manager', 'line')
                 .order_by('last_name', 'first_name')
             )
         else:
             employees_list = list(
-                Employee.objects.filter(manager=current_user)
+                Employee.active_objects.filter(manager=current_user)
                 .select_related('manager', 'line')
                 .order_by('last_name', 'first_name')
             )
@@ -7904,7 +7568,7 @@ def export_matrice_excel(request):
 
     employee_ids = [e.id for e in employees_list]
 
-    all_training_records = TrainingRecord.objects.filter(
+    all_training_records = TrainingRecord.objects.filter(employee__is_active=True).filter(
         employee_id__in=employee_ids,
         task__in=tasks,
         lines=production_line
@@ -8286,7 +7950,7 @@ def export_matrice_select(request):
     ).distinct().values_list('id', flat=True)
 
     leader_employee_ids = set(
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             user_id__in=team_leader_user_ids
         ).values_list('id', flat=True)
     )
@@ -8299,11 +7963,11 @@ def export_matrice_select(request):
     if is_team_leader:
         if hasattr(current_user, 'employee_profile'):
             try:
-                team_leader_employee = current_user.employee_profile
+                team_leader_employee = (current_user.employee_profile if current_user.employee_profile.is_active else None)
             except Exception:
                 pass
         if not team_leader_employee:
-            team_leader_employee = Employee.objects.filter(
+            team_leader_employee = Employee.active_objects.filter(
                 Q(first_name__iexact=current_user.first_name,
                   last_name__iexact=current_user.last_name) |
                 Q(matricule__iexact=current_user.username)
@@ -8313,7 +7977,7 @@ def export_matrice_select(request):
     # EMPLOYÉS — même logique que matrix_view
     # ═══════════════════════════════════════════════════════
     if is_team_leader:
-        operators_qs = Employee.objects.filter(
+        operators_qs = Employee.active_objects.filter(
             visible_lines=production_line,
             manager=current_user
         ).exclude(
@@ -8335,11 +7999,11 @@ def export_matrice_select(request):
             leader_emp = None
             if hasattr(leader, 'employee_profile'):
                 try:
-                    leader_emp = leader.employee_profile
+                    leader_emp = (leader.employee_profile if leader.employee_profile.is_active else None)
                 except Exception:
                     pass
             if not leader_emp:
-                leader_emp = Employee.objects.filter(
+                leader_emp = Employee.active_objects.filter(
                     Q(first_name__iexact=leader.first_name,
                       last_name__iexact=leader.last_name) |
                     Q(matricule__iexact=leader.username)
@@ -8349,7 +8013,7 @@ def export_matrice_select(request):
                 employees_list.append(leader_emp)
                 seen_ids.add(leader_emp.id)
 
-            leader_operators = Employee.objects.filter(
+            leader_operators = Employee.active_objects.filter(
                 visible_lines=production_line,
                 manager=leader
             ).exclude(
@@ -8484,7 +8148,7 @@ def team_leader_transfer_view(request):
 
         # ── Employé ───────────────────────────────────────────────
         try:
-            employee = Employee.objects.get(id=int(employee_id), manager=user)
+            employee = Employee.active_objects.get(id=int(employee_id), manager=user)
         except (Employee.DoesNotExist, ValueError):
             messages.error(request, "❌ Opérateur introuvable ou non autorisé.")
             return redirect('team_leader_transfer')
@@ -8517,11 +8181,6 @@ def team_leader_transfer_view(request):
             return redirect('team_leader_transfer')
 
         old_line = employee.line
-
-        # ── Vérifier que ce n'est pas la même ligne ───────────────
-        if old_line == new_line:
-            messages.warning(request, "⚠️ L'employé est déjà sur cette ligne.")
-            return redirect('team_leader_transfer')
 
         # ── Vérifier demande en attente ───────────────────────────
         existing = LineTransferApprovalRequest.objects.filter(
@@ -8566,7 +8225,7 @@ def team_leader_transfer_view(request):
     # ═══════════════════════════════════════════════════════════════
 
     # ── Mes employés ──────────────────────────────────────────────
-    my_employees = Employee.objects.filter(
+    my_employees = Employee.active_objects.filter(
         manager=user
     ).select_related(
         'line'
@@ -8610,7 +8269,7 @@ def team_leader_transfer_view(request):
 
         lines_list = []
         for line in chef_lines:
-            operators_count = Employee.objects.filter(
+            operators_count = Employee.active_objects.filter(
                 visible_lines=line
             ).count()
 
@@ -8657,6 +8316,8 @@ def team_leader_transfer_view(request):
 
 
 @login_required
+@user_passes_test(is_rh_user)
+@transaction.atomic
 def rh_transfer_approvals(request):
     """
     Vue RH pour approuver ou refuser les demandes de transfert.
@@ -8671,7 +8332,7 @@ def rh_transfer_approvals(request):
         req_id = request.POST.get("request_id")
         action = request.POST.get("action")
 
-        req = get_object_or_404(LineTransferApprovalRequest, pk=req_id)
+        req = get_object_or_404(LineTransferApprovalRequest.objects.select_for_update(), pk=req_id)
 
         if req.approved is not None:
             messages.warning(request, "⚠️ Cette demande a déjà été traitée.")
@@ -8681,9 +8342,20 @@ def rh_transfer_approvals(request):
         # APPROBATION
         # ══════════════════════════════════════════════════════════
         if action == "approve":
-            employee = req.employee
+            employee = Employee.objects.select_for_update().get(pk=req.employee_id)
+            if not employee.is_active:
+                messages.error(request, 'Opérateur inactif : transfert interdit.')
+                return redirect('rh_transfer_approvals')
             old_line = req.from_line
             new_line = req.to_line
+
+            if (employee.manager_id != req.requested_by_id
+                    or employee.line_id != req.from_line_id
+                    or req.new_manager_id is None
+                    or req.new_manager_id == employee.manager_id
+                    or not new_line.team_leaders.filter(pk=req.new_manager_id).exists()):
+                messages.error(request, "Demande périmée ou chef destinataire invalide.")
+                return redirect("rh_transfer_approvals")
 
             # 1. Valider la demande
             req.approved          = True
@@ -8691,6 +8363,12 @@ def rh_transfer_approvals(request):
             req.decision_by       = user
             req.notification_seen = False
             req.save()
+
+            if old_line == new_line:
+                employee.manager = req.new_manager
+                employee.save(update_fields=["manager"])
+                messages.success(request, "Transfert approuvé : responsable mis à jour, ligne conservée.")
+                return redirect("rh_transfer_approvals")
 
             # 2. Mettre à jour ligne principale + manager
             employee.line    = new_line
@@ -8791,7 +8469,7 @@ def rh_transfer_approvals(request):
     # ═══════════════════════════════════════════════════════════════
 
     pending = LineTransferApprovalRequest.objects.filter(
-        approved__isnull=True
+        approved__isnull=True, employee__is_active=True,
     ).select_related(
         'employee', 'employee__line',
         'from_line', 'to_line',
@@ -8855,12 +8533,12 @@ def rh_transfer_approvals(request):
     rejected_count = LineTransferApprovalRequest.objects.filter(approved=False).count()
     total_count    = LineTransferApprovalRequest.objects.count()
 
-    multiline_employees_count = Employee.objects.annotate(
+    multiline_employees_count = Employee.active_objects.annotate(
         vl_count=Count('visible_lines')
     ).filter(vl_count__gte=2).count()
 
     top_lines = ProductionLine.objects.annotate(
-        visible_count=Count('visible_employees')
+        visible_count=Count('visible_employees', filter=Q(visible_employees__is_active=True))
     ).order_by('-visible_count')[:5]
 
     context = {
@@ -8901,7 +8579,7 @@ def get_chef_lines(request):
 
     lines_data = []
     for line in lines:
-        operators_count = Employee.objects.filter(
+        operators_count = Employee.active_objects.filter(
             visible_lines=line
         ).count()
 
@@ -8951,7 +8629,7 @@ def rh_operators_overview(request):
     # ═══════════════════════════════════════════════════════════════════
     # REQUÊTE DE BASE
     # ═══════════════════════════════════════════════════════════════════
-    employees = Employee.objects.select_related(
+    employees = Employee.active_objects.select_related(
         'line', 'manager', 'user'
     ).order_by('line__code', 'last_name', 'first_name')
     
@@ -8973,12 +8651,12 @@ def rh_operators_overview(request):
                 
                 # 1. Employés actuellement sur cette ligne
                 current_employee_ids = set(
-                    Employee.objects.filter(line_id=line_id).values_list('id', flat=True)
+                    Employee.active_objects.filter(line_id=line_id).values_list('id', flat=True)
                 )
                 
                 # 2. Employés ayant des formations sur cette ligne
                 training_employee_ids = set(
-                    TrainingRecord.objects.filter(
+                    TrainingRecord.objects.filter(employee__is_active=True).filter(
                         lines__id=line_id
                     ).values_list('employee_id', flat=True).distinct()
                 )
@@ -9095,7 +8773,7 @@ def rh_operators_overview(request):
                 history_info['last_date'] = timezone.now().date()
             
             # Compter les formations sur cette ligne
-            history_info['training_count'] = TrainingRecord.objects.filter(
+            history_info['training_count'] = TrainingRecord.objects.filter(employee__is_active=True).filter(
                 employee_id=emp_id,
                 lines__id=line_id
             ).count()
@@ -9103,13 +8781,13 @@ def rh_operators_overview(request):
             line_history_data[emp_id] = history_info
     
     # Récupérer toutes les formations
-    all_records = TrainingRecord.objects.filter(
+    all_records = TrainingRecord.objects.filter(employee__is_active=True).filter(
         employee_id__in=all_employee_ids
     ).select_related('task', 'employee').order_by('employee', 'task', '-date')
     
     # ✅ Si on filtre par ligne avec historique, récupérer les formations de cette ligne
     if selected_line_id and include_history:
-        line_specific_records = TrainingRecord.objects.filter(
+        line_specific_records = TrainingRecord.objects.filter(employee__is_active=True).filter(
             employee_id__in=all_employee_ids,
             lines__id=int(selected_line_id)
         ).select_related('task', 'employee').order_by('employee', 'task', '-date')
@@ -9332,7 +9010,7 @@ def rh_train_team_leader(request):
             # ═══════════════════════════════════════════════════════════════
             # Assigner automatiquement le RH connecté comme formateur
             # ═══════════════════════════════════════════════════════════════
-            rh_employee = Employee.objects.filter(
+            rh_employee = Employee.active_objects.filter(
                 Q(user=user) |
                 Q(first_name__iexact=user.first_name, last_name__iexact=user.last_name) |
                 Q(matricule__iexact=user.username)
@@ -9393,7 +9071,7 @@ def rh_train_team_leader(request):
     leaders_data = []
     
     for tl_user in User.objects.filter(id__in=team_leader_user_ids):
-        leader_emp = Employee.objects.filter(
+        leader_emp = Employee.active_objects.filter(
             Q(user=tl_user) |
             Q(first_name__iexact=tl_user.first_name, last_name__iexact=tl_user.last_name) |
             Q(matricule__iexact=tl_user.username)
@@ -9486,6 +9164,9 @@ def rh_train_team_leader(request):
         })
     
     context = {
+        "show_leader_historical_bulk": (getattr(settings, "ENABLE_HISTORICAL_BULK_LEADER_TRAINING", False)
+                                         and can_manage_leader_training(request.user)),
+
         'form': form,
         'leaders_data': leaders_data,
         'recent_trainings': recent_trainings,
@@ -9922,7 +9603,7 @@ def quality_dashboard(request):
     """
 
     # ── KPIs ──────────────────────────────────────────────────────
-    total_employees = Employee.objects.count()
+    total_employees = Employee.active_objects.count()
     total_lines     = ProductionLine.objects.count()
     total_tasks     = Task.objects.count()
 
@@ -9930,28 +9611,28 @@ def quality_dashboard(request):
     level_stats = {
 
         # Niveau I : En formation
-        'in_training': TrainingRecord.objects.filter(
+        'in_training': TrainingRecord.objects.filter(employee__is_active=True).filter(
             level=TrainingLevel.IN_TRAINING
         ).count(),
 
         # Niveau L : Approuvé
-        'supervised': TrainingRecord.objects.filter(
+        'supervised': TrainingRecord.objects.filter(employee__is_active=True).filter(
             level=TrainingLevel.SUPERVISED
         ).count(),
 
         # Niveau U : Formateur
-        'trainer': TrainingRecord.objects.filter(
+        'trainer': TrainingRecord.objects.filter(employee__is_active=True).filter(
             level=TrainingLevel.TRAINER
         ).count(),
 
     }
 
     # ── Demandes en attente ───────────────────────────────────────
-    pending_training  = TrainingApprovalRequest.objects.filter(
+    pending_training  = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).count()
 
-    pending_requalif  = RequalificationApprovalRequest.objects.filter(
+    pending_requalif  = RequalificationApprovalRequest.objects.filter(employee__is_active=True).filter(
         approved__isnull=True
     ).count()
 
@@ -9964,7 +9645,7 @@ def quality_dashboard(request):
     #   'primary_employees' → employés dont c'est la ligne principale (FK)
     #   'visible_employees' → employés qui voient cette ligne (M2M)
     lines_stats = ProductionLine.objects.annotate(
-        nb_employees=Count('primary_employees', distinct=True),  # ✅
+        nb_employees=Count('primary_employees', filter=Q(primary_employees__is_active=True), distinct=True),  # ✅
         nb_tasks=Count('tasks', distinct=True),
     ).order_by('-nb_employees')
 
@@ -9973,7 +9654,7 @@ def quality_dashboard(request):
         'employee', 'from_line', 'to_line'
     ).order_by('-transfer_date')[:6]
 
-    recent_requalifs = RequalificationRecord.objects.select_related(
+    recent_requalifs = RequalificationRecord.objects.filter(employee__is_active=True).select_related(
         'employee', 'task', 'line'
     ).order_by('-requalification_date')[:6]
 
@@ -10004,7 +9685,7 @@ def quality_operators(request):
     Lecture seule — aucune modification possible.
     """
 
-    employees = Employee.objects.select_related(
+    employees = Employee.active_objects.select_related(
         'line', 'manager'
     ).order_by('last_name', 'first_name')
 
@@ -10025,7 +9706,7 @@ def quality_operators(request):
     # ── Enrichir avec les stats de la matrice ─────────────────────
     employees_data = []
     for emp in employees:
-        entries = MatrixEntry.objects.filter(employee=emp)
+        entries = MatrixEntry.objects.filter(employee__is_active=True).filter(employee=emp)
         nb_tasks = entries.count()
 
         employees_data.append({
@@ -10071,17 +9752,17 @@ def quality_team_leaders(request):
     leaders_data = []
     for leader in team_leaders:
         lines        = leader.managed_lines.all()
-        nb_employees = leader.managed_employees.count()
+        nb_employees = leader.managed_employees.filter(is_active=True).count()
 
         # Taux de formateurs parmi ses employés
-        emp_ids = leader.managed_employees.values_list('id', flat=True)
-        entries = MatrixEntry.objects.filter(employee_id__in=emp_ids)
+        emp_ids = leader.managed_employees.filter(is_active=True).values_list('id', flat=True)
+        entries = MatrixEntry.objects.filter(employee__is_active=True).filter(employee_id__in=emp_ids)
         nb_entries = entries.count()
         nb_trainer  = entries.filter(level=TrainingLevel.TRAINER).count()
         taux = round((nb_trainer * 100 / nb_entries) if nb_entries > 0 else 0)
 
         # Demandes en attente soumises par ce chef
-        pending = TrainingApprovalRequest.objects.filter(
+        pending = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             requested_by=leader,
             approved__isnull=True
         ).count()
@@ -10629,7 +10310,7 @@ def quality_line_detail(request, line_id):
     ).distinct().values_list('id', flat=True)
 
     team_leader_emp_ids = set(
-        Employee.objects.filter(
+        Employee.active_objects.filter(
             user_id__in=team_leader_user_ids
         ).values_list('id', flat=True)
     )
@@ -10638,10 +10319,10 @@ def quality_line_detail(request, line_id):
     def get_leader_employee(leader):
         try:
             if hasattr(leader, 'employee_profile'):
-                return leader.employee_profile
+                return (leader.employee_profile if leader.employee_profile.is_active else None)
         except Exception:
             pass
-        return Employee.objects.filter(
+        return Employee.active_objects.filter(
             Q(first_name__iexact=leader.first_name,
               last_name__iexact=leader.last_name) |
             Q(matricule__iexact=leader.username)
@@ -10649,7 +10330,7 @@ def quality_line_detail(request, line_id):
 
     # ── Helper : construire training_dict ─────────────────────────
     def build_training_dict(employee_ids):
-        records = TrainingRecord.objects.filter(
+        records = TrainingRecord.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task__in=tasks,
             lines=line
@@ -10671,14 +10352,14 @@ def quality_line_detail(request, line_id):
 
     # ── Helper : construire approval_dict ─────────────────────────
     def build_approval_dict(employee_ids):
-        req_on_line = TrainingApprovalRequest.objects.filter(
+        req_on_line = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task__in=tasks,
             approved__isnull=True,
             line=line
         ).select_related('employee', 'task', 'line')
 
-        req_fallback = TrainingApprovalRequest.objects.filter(
+        req_fallback = TrainingApprovalRequest.objects.filter(employee__is_active=True).filter(
             employee_id__in=employee_ids,
             task__in=tasks,
             approved__isnull=True,
@@ -10906,7 +10587,7 @@ def quality_line_detail(request, line_id):
             team_leader_employees[leader.id] = leader_employee
 
         # Même filtre que matrix_view
-        line_employees = Employee.objects.filter(
+        line_employees = Employee.active_objects.filter(
             visible_lines=line,
             manager=leader
         ).exclude(
@@ -11115,3 +10796,12 @@ def get_questionnaire_by_task(request):
     ]
 
     return JsonResponse({"questions": data})
+
+
+@rh_required
+@require_POST
+def rh_employee_reactivate(request, pk):
+    get_object_or_404(Employee, pk=pk)
+    employee = set_employee_status(employee_id=pk, user=request.user, is_active=True)
+    messages.success(request, f"{employee} réactivé avec son historique.")
+    return redirect("employee_list_rh")

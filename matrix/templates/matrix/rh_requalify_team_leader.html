@@ -228,6 +228,9 @@
                 <i class="fas fa-crown text-amber-600 text-xl"></i>
             </div>
             <div>
+                {% if show_leader_historical_bulk %}
+                <a href="{% url 'leader_historical_bulk' %}" class="text-blue-700 underline">Saisie historique groupée des chefs d'équipe</a>
+                {% endif %}
                 <h1 class="text-xl font-bold text-gray-900">
                     Requalification — Chefs d'équipe
                 </h1>

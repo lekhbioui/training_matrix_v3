@@ -12,7 +12,13 @@ class Command(BaseCommand):
         with open(options["csv_file"], newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                emp, _ = Employee.objects.get_or_create(matricule=row["matricule"], defaults={"first_name": row["first_name"], "last_name": row["last_name"]})
+                matricule = row["matricule"].strip().upper()
+                emp = Employee.objects.filter(matricule__iexact=matricule).first()
+                if emp is None:
+                    emp = Employee.objects.create(matricule=matricule, first_name=row["first_name"], last_name=row["last_name"])
+                if not emp.is_active:
+                    self.stderr.write(f"{matricule} : inactif, ligne ignorée ; réactivation RH requise.")
+                    continue
                 task, _ = Task.objects.get_or_create(code=row["task_code"], defaults={"title": row["task_title"]})
                 level = int(row["level"])
                 entry, created = MatrixEntry.objects.update_or_create(

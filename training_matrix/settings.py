@@ -26,7 +26,7 @@ SECRET_KEY = 'django-insecure-0(-u2px6$(2ggox!%09l4lsh6$kz21rwamk=2uv-ktv791=4d9
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ["10.144.80.24", "localhost", "127.0.0.1"]
 
 
 # Application definition
@@ -182,3 +182,6 @@ SITE_URL = APP_BASE_URL  # Alias pour compatibilité
 
 # Chemin vers le logo de l'entreprise (relatif à static/)
 COMPANY_LOGO_PATH = "images/logo.png"
+
+# Independent switch: supervisor historical entry never changes operator entry.
+ENABLE_HISTORICAL_BULK_LEADER_TRAINING = True

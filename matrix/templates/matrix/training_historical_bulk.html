@@ -1,0 +1,51 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saisie historique groupée · Training Matrix</title>
+<link rel="icon" href="{% static 'images/logo.png' %}">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f8fafc;color:#1e293b;font:14px Inter,system-ui,sans-serif}main{max-width:1100px;margin:32px auto;padding:0 20px}a{color:#1e40af}header{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:24px}h1{font-size:26px;margin:6px 0}h2{font-size:18px;margin:0 0 18px}h3{font-size:15px;margin:0 0 12px}.muted{color:#64748b;line-height:1.6}.eyebrow{color:#1e40af;font-weight:600;font-size:12px;letter-spacing:.08em}.card{background:white;border:1px solid #e2e8f0;border-radius:12px;padding:24px;margin-bottom:20px;box-shadow:0 1px 3px #0f172a08}.notice{background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:16px;line-height:1.6;margin-bottom:20px}.errorlist,.error{color:#b91c1c}.error{background:#fef2f2;padding:14px;border-radius:8px;margin-bottom:16px}.errorlist{padding-left:20px;font-size:13px}label{display:block;font-weight:500;margin:10px 0 6px}input:not([type=checkbox]):not([type=radio]),select,textarea{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:6px;font:inherit;background:white}input:focus,select:focus,textarea:focus{outline:2px solid #93c5fd;outline-offset:1px}input[type=checkbox],input[type=radio]{accent-color:#1e40af}.operators{max-height:240px;overflow:auto;border:1px solid #e2e8f0;border-radius:6px;padding:8px 16px}.operators label{font-weight:400}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.event{border-bottom:1px solid #e2e8f0;padding:12px 0 18px}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}button,.button{display:inline-block;padding:11px 18px;border:1px solid #cbd5e1;border-radius:7px;font:500 14px Inter,system-ui;cursor:pointer;background:white;color:#334155;text-decoration:none}.primary{background:#1e40af;color:white;border-color:#1e40af}.success{background:#ecfdf5;border:1px solid #6ee7b7;padding:18px;border-radius:8px;margin-bottom:20px}.entry{border:1px solid #e2e8f0;border-radius:8px;padding:18px;margin:16px 0}.question{padding:12px 0;border-top:1px solid #f1f5f9}.question label{font-weight:400}.summary{width:100%;border-collapse:collapse}.summary th,.summary td{text-align:left;padding:10px;border-bottom:1px solid #e2e8f0}.table-scroll{overflow:auto}@media(max-width:650px){.grid{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column}.card{padding:18px}main{padding:0 12px}}
+</style>
+</head>
+<body><main>
+<header><div><div class="eyebrow">TRAINING MATRIX / FORMATIONS</div><h1>Saisie historique groupée</h1><div class="muted">Plusieurs formations, des dates réelles et un questionnaire par opérateur.</div></div><a class="button" href="{% url 'matrix_view' %}">Retour à la matrice</a></header>
+<div class="notice">Les formations restent en attente de validation RH et du plan de formation requis. Les niveaux préalables doivent déjà être approuvés : I → L (7 jours), L → U (21 jours). Cette saisie ne modifie aucune affectation. Maximum : 20 lignes de formation et 200 enregistrements individuels.</div>
+{% if batch_error %}<div class="error" role="alert">{{ batch_error }}</div>{% endif %}
+<form method="post" id="bulk-form" data-options-url="{% url 'historical_training_bulk_options' %}">{% csrf_token %}
+<section class="card"><h2>1. Choisir la ligne et les opérateurs</h2>
+{{ selection.non_field_errors }}
+<label for="{{ selection.line.id_for_label }}">{{ selection.line.label }}</label>{{ selection.line }}{{ selection.line.errors }}
+<label>{{ selection.employees.label }}</label><p class="muted" id="operator-status" role="status" aria-live="polite">{% if selection.line.value %}Opérateurs actifs actuellement affectés à cette ligne et autorisés pour votre compte.{% else %}Sélectionnez une ligne pour afficher ses opérateurs.{% endif %}</p><div class="operators" id="bulk-operators" aria-describedby="operator-status">{{ selection.employees }}</div><div id="operator-errors">{{ selection.employees.errors }}</div>
+<div class="actions"><button type="submit" name="action" value="setup" formnovalidate>Charger les tâches de cette ligne</button></div>
+</section>
+<section class="card"><h2>2. Définir les anciennes formations</h2><p class="muted">Chaque ligne s'applique à tous les opérateurs sélectionnés. Après un changement de tâche, de niveau ou d'opérateurs, rechargez les questionnaires.</p>
+{{ events.management_form }}{{ events.non_form_errors }}
+<div id="event-rows">{% for event in events %}<div class="event">{{ event.non_field_errors }}<div class="grid">{% for field in event.visible_fields %}{% if field.name != 'DELETE' %}<div><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{{ field.errors }}</div>{% endif %}{% endfor %}</div><label>{{ event.DELETE }} Retirer cette formation</label></div>{% endfor %}</div>
+<template id="empty-event"><div class="event"><div class="grid">{% for field in events.empty_form.visible_fields %}{% if field.name != 'DELETE' %}<div><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}</div>{% endif %}{% endfor %}</div><label>{{ events.empty_form.DELETE }} Retirer cette formation</label></div></template>
+<div class="actions"><button type="button" id="add-event">+ Ajouter une formation</button><button type="submit" name="action" value="questionnaires" formnovalidate>Charger les questionnaires individuels</button></div>
+</section>
+{% if entries %}<section class="card" data-bulk-dependent><h2>3. Renseigner les questionnaires</h2><p class="muted">Les réponses sont enregistrées séparément pour chaque opérateur. Vérifiez leur exactitude à la date indiquée.</p>
+{% for entry in entries %}<article class="entry"><input type="hidden" name="answers-{{ entry.index }}-context" value="{{ entry.questionnaire_token }}"><h3>{{ entry.employee }} · {{ entry.task }}</h3><p class="muted">{{ entry.date|date:"d/m/Y" }} · Niveau {% if entry.level == 0 %}I{% elif entry.level == 1 %}L{% else %}U{% endif %}</p>
+{% if entry.form.errors %}<div class="error" role="alert">{{ entry.form.errors }}</div>{% endif %}
+{% for item in entry.form.questionnaire_fields %}<div class="question"><label>{{ item.question.text }}{% if item.question.is_required %} *{% endif %}</label>{% if item.question.help_text %}<p class="muted">{{ item.question.help_text }}</p>{% endif %}{{ item.answer }}<label for="{{ item.comment.id_for_label }}">Commentaire</label>{{ item.comment }}</div>{% empty %}<p class="muted">Aucun questionnaire actif configuré pour cette formation.</p>{% endfor %}
+{% if entry.form.training_questions %}<label for="{{ entry.form.questionnaire_general_comment.id_for_label }}">Commentaire général</label>{{ entry.form.questionnaire_general_comment }}{% endif %}
+</article>{% endfor %}
+<div class="actions"><button type="submit" class="primary" name="action" value="preview" formnovalidate>Vérifier et afficher l'aperçu</button></div>
+</section>{% endif %}
+{% if preview_token %}<section class="card" data-bulk-dependent><h2>4. Confirmer le lot</h2><div class="success" role="status">Toutes les validations de saisie sont satisfaites. {{ entries|length }} formations seront soumises individuellement à RH. Aucun enregistrement n'a encore été créé.</div>
+<div class="table-scroll"><table class="summary"><thead><tr><th>Opérateur</th><th>Tâche</th><th>Niveau</th><th>Date réelle</th></tr></thead><tbody>{% for entry in entries %}<tr><td>{{ entry.employee }}</td><td>{{ entry.task }}</td><td>{% if entry.level == 0 %}I{% elif entry.level == 1 %}L{% else %}U{% endif %}</td><td>{{ entry.date|date:"d/m/Y" }}</td></tr>{% endfor %}</tbody></table></div>
+<input type="hidden" name="preview_token" value="{{ preview_token }}"><p class="muted">Toute modification nécessite un nouvel aperçu. Confirmation valable 30 minutes.</p>
+<div class="actions"><button type="submit" class="primary" name="action" value="confirm" formnovalidate>Confirmer les {{ entries|length }} formations</button></div></section>{% endif %}
+</form></main>
+<script>
+'use strict';
+const total=document.getElementById('id_events-TOTAL_FORMS');
+document.getElementById('add-event').addEventListener('click',()=>{
+ const count=Number(total.value);if(count>=20)return;
+ document.getElementById('event-rows').insertAdjacentHTML('beforeend',document.getElementById('empty-event').innerHTML.replaceAll('__prefix__',String(count)));
+ total.value=count+1;
+});
+</script><script src="{% static 'matrix/js/historical-training-bulk.js' %}" defer></script></body></html>

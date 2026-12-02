@@ -498,16 +498,22 @@
         <i class="fas fa-user text-gray-400 mr-1"></i>
         Employé <span class="required">*</span>
     </label>
+    <label for="requalification-operator-search">Rechercher par matricule</label>
+    <input type="search" id="requalification-operator-search"
+           data-operator-search="employee_select"
+           placeholder="Saisir un matricule" autocomplete="off"
+           aria-controls="employee_select">
     <select name="employee_id" id="employee_select" required>
         <option value="">
             -- Sélectionner un employé 
             ({{ employees_to_requalify|length }}) --
         </option>
         {% if selected_employee %}
-        <option value="{{ selected_employee.pk }}" data-line-id="{{ form.line_id.value|default_if_none:'' }}" selected>{{ selected_employee }}</option>
+        <option value="{{ selected_employee.pk }}" data-matricule="{{ selected_employee.matricule }}" data-line-id="{{ form.line_id.value|default_if_none:'' }}" selected>{{ selected_employee }}</option>
         {% endif %}
         {% for item in employees_to_requalify %}
         <option value="{{ item.employee.id }}"
+                data-matricule="{{ item.employee.matricule }}"
                 data-line-id="{{ item.line.id }}"
                 data-line="{{ item.line.name|default:'-' }}"
                 data-line-code="{{ item.line.code|default:'-' }}"
@@ -938,6 +944,7 @@ document.addEventListener('DOMContentLoaded', function () {
             const employeeId = this.dataset.employeeId;
             const lineId     = this.dataset.lineId;
 
+            employeeSelect.dispatchEvent(new Event('operator-search:reset'));
             employeeSelect.value = employeeId;
             loadLines(employeeId, lineId);
 
@@ -986,5 +993,6 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 </script>
 
+<script src="{% static 'matrix/js/operator-search.js' %}"></script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 # admin.py
 
+from django.db import DatabaseError
 from django.utils import timezone
 from django.contrib.messages import constants as message_constants
 from django.contrib import admin
@@ -9,6 +10,8 @@ from django.utils.html import format_html
 from django.urls import reverse
 from django.db.models import Q
 from import_export.admin import ImportExportModelAdmin
+from django.core.exceptions import ValidationError, PermissionDenied
+from django.http import HttpResponseRedirect
 
 from .models import (
     Employee, LineTransfer, LineTransferApprovalRequest, PendingEmployee, ProductionLine, Task,
@@ -17,6 +20,30 @@ from .models import (
     QualityProfile, TrainingLevel
 )
 from .resources import TrainingRecordResource
+from .forms_employee_admin import EmployeeAdminForm, LineTransferAdminForm
+from . import services_employee_admin, services_employee_status
+
+
+class EmployeeAdminWriteErrorsMixin:
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        try:
+            return super().changeform_view(request, object_id, form_url, extra_context)
+        except ValidationError as exc:
+            self.message_user(request, "; ".join(exc.messages), level=message_constants.ERROR)
+            return HttpResponseRedirect(request.path)
+
+
+class ActiveEmployeeOperationAdminMixin:
+    """Historical records remain readable; inactive subjects cannot be edited."""
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and not Employee.active_objects.filter(pk=obj.employee_id).exists():
+            return False
+        return super().has_change_permission(request, obj)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.remote_field.model is Employee:
+            kwargs["queryset"] = Employee.active_objects.all()
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -248,10 +275,53 @@ class VisibleLinesInline(admin.TabularInline):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @admin.register(Employee)
-class EmployeeAdmin(admin.ModelAdmin):
+class EmployeeAdmin(EmployeeAdminWriteErrorsMixin, admin.ModelAdmin):
+    form = EmployeeAdminForm
+    readonly_fields = ()
+
+    def get_readonly_fields(self, request, obj=None):
+        if not request.user.is_superuser:
+            return ("first_name", "last_name", "matricule", "hire_date", "line", "manager", "visible_lines", "user", "is_active")
+        if obj and not Employee.active_objects.filter(pk=obj.pk).exists():
+            return ("line", "manager", "visible_lines", "user")
+        return ()
+
+    def has_add_permission(self, request):
+        return request.user.is_active and request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_active and request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description="Désactiver les opérateurs", permissions=["change"])
+    def deactivate_employees(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
+        from .services_employee_status import set_employee_status
+        for employee in queryset:
+            set_employee_status(employee_id=employee.pk, user=request.user, is_active=False)
+
+    @admin.action(description="Réactiver les opérateurs", permissions=["change"])
+    def reactivate_employees(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
+        from .services_employee_status import set_employee_status
+        for employee in queryset:
+            set_employee_status(employee_id=employee.pk, user=request.user, is_active=True)
+
+    def get_actions(self, request):
+        if not (request.user.is_active and request.user.is_superuser):
+            return {}
+        actions = super().get_actions(request)
+        for name in ("deactivate_employees", "reactivate_employees"):
+            method = getattr(type(self), name)
+            actions[name] = (method, name, method.short_description)
+        return actions
+
 
     # ── Colonnes de la liste ────────────────────────────────────────────
     list_display = (
+        "is_active",
         "matricule",
         "full_name_display",
         "line",
@@ -264,6 +334,7 @@ class EmployeeAdmin(admin.ModelAdmin):
 
     # ── Filtres latéraux ────────────────────────────────────────────────
     list_filter = (
+        "is_active",
         HasUserAccountFilter,
         IsTeamLeaderFilter,
         VisibleLineFilter,          # ✅ NOUVEAU
@@ -286,12 +357,12 @@ class EmployeeAdmin(admin.ModelAdmin):
     list_per_page = 50
 
     # ── Édition en liste (colonnes simples uniquement) ──────────────────
-    list_editable = ("line", "manager")
+    list_editable = ()
 
     # ── Fieldsets du formulaire de modification ─────────────────────────
     fieldsets = (
         ("👤 Informations personnelles", {
-            "fields": ("first_name", "last_name", "matricule", "hire_date"),
+            "fields": ("first_name", "last_name", "matricule", "hire_date", "is_active"),
         }),
         ("🏭 Affectation principale", {
             "fields": ("line", "manager"),
@@ -334,9 +405,7 @@ class EmployeeAdmin(admin.ModelAdmin):
 
     # ── Actions ─────────────────────────────────────────────────────────
     actions = [
-        'link_to_user_auto',
         'unlink_user',
-        'create_user_and_link',
         'sync_visible_lines_from_main',    # ✅ NOUVEAU
         'add_to_all_managed_lines',        # ✅ NOUVEAU
         'clear_visible_lines',             # ✅ NOUVEAU
@@ -354,13 +423,26 @@ class EmployeeAdmin(admin.ModelAdmin):
         return qs.filter(manager=request.user)
 
     def save_model(self, request, obj, form, change):
-        if not obj.manager:
-            obj.manager = request.user
-        super().save_model(request, obj, form, change)
+        services_employee_admin.require_employee_superuser(request.user)
+        services_employee_admin.save_employee(
+            employee=obj, user=request.user, expected_line_id=form.previous_line_id,
+        )
 
-        # ✅ AUTO : S'assurer que la ligne principale est dans visible_lines
-        if obj.line and obj.line not in obj.visible_lines.all():
-            obj.visible_lines.add(obj.line)
+    def save_related(self, request, form, formsets, change):
+        services_employee_admin.require_employee_superuser(request.user)
+        super().save_related(request, form, formsets, change)
+        employee = form.instance
+        desired = form.cleaned_data.get("is_active", employee.is_active)
+        required = services_employee_admin.required_visible_lines(employee, form.previous_line_id)
+        if employee.is_active and required:
+            employee.visible_lines.add(*required)
+        if desired != employee.is_active:
+            updated = services_employee_status.set_employee_status(
+                employee_id=employee.pk, user=request.user, is_active=desired,
+            )
+            employee.is_active = updated.is_active
+        if employee.is_active and required:
+            employee.visible_lines.add(*required)
 
     # ═══════════════════════════════════════════════════════════════════
     # COLONNES PERSONNALISÉES
@@ -455,9 +537,10 @@ class EmployeeAdmin(admin.ModelAdmin):
 
     @admin.action(description="🔗 Lier automatiquement à un User (par nom/matricule)")
     def link_to_user_auto(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
         linked, errors = 0, []
 
-        for employee in queryset:
+        for employee in queryset.filter(is_active=True):
             if employee.user:
                 continue
 
@@ -488,14 +571,16 @@ class EmployeeAdmin(admin.ModelAdmin):
 
     @admin.action(description="🔓 Supprimer la liaison User")
     def unlink_user(self, request, queryset):
-        count = queryset.filter(user__isnull=False).update(user=None)
+        services_employee_admin.require_employee_superuser(request.user)
+        count = queryset.filter(is_active=True, user__isnull=False).update(user=None)
         self.message_user(request, f"✅ {count} liaison(s) supprimée(s).")
 
     @admin.action(description="👑 Créer un compte User et lier")
     def create_user_and_link(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
         created, errors = 0, []
 
-        for employee in queryset:
+        for employee in queryset.filter(is_active=True):
             if employee.user:
                 errors.append(f"{employee}: déjà un compte")
                 continue
@@ -538,6 +623,7 @@ class EmployeeAdmin(admin.ModelAdmin):
         description="🔄 Synchroniser visible_lines depuis la ligne principale"
     )
     def sync_visible_lines_from_main(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
         """
         Pour chaque employé sélectionné :
         - Ajoute sa ligne principale (FK line) dans visible_lines
@@ -545,7 +631,7 @@ class EmployeeAdmin(admin.ModelAdmin):
         """
         synced, skipped = 0, 0
 
-        for emp in queryset:
+        for emp in queryset.filter(is_active=True):
             if emp.line:
                 emp.visible_lines.add(emp.line)
                 synced += 1
@@ -570,6 +656,7 @@ class EmployeeAdmin(admin.ModelAdmin):
         description="➕ Ajouter aux matrices de toutes les lignes du manager"
     )
     def add_to_all_managed_lines(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
         """
         Pour chaque employé sélectionné :
         - Récupère toutes les lignes gérées par son manager
@@ -577,7 +664,7 @@ class EmployeeAdmin(admin.ModelAdmin):
         """
         updated, skipped = 0, 0
 
-        for emp in queryset:
+        for emp in queryset.filter(is_active=True):
             if emp.manager:
                 managed = ProductionLine.objects.filter(
                     team_leaders=emp.manager
@@ -606,10 +693,11 @@ class EmployeeAdmin(admin.ModelAdmin):
     # ✅ NOUVELLE ACTION : Vider les lignes de visibilité
     @admin.action(description="🗑️ Vider les lignes de visibilité")
     def clear_visible_lines(self, request, queryset):
+        services_employee_admin.require_employee_superuser(request.user)
         """Retire toutes les lignes de visibilité des employés sélectionnés."""
         count = 0
-        for emp in queryset:
-            emp.visible_lines.clear()
+        for emp in queryset.filter(is_active=True):
+            emp.visible_lines.set([emp.line] if emp.line_id else [])
             count += 1
 
         self.message_user(
@@ -643,7 +731,7 @@ class TaskAdmin(admin.ModelAdmin):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @admin.register(MatrixEntry)
-class MatrixEntryAdmin(admin.ModelAdmin):
+class MatrixEntryAdmin(ActiveEmployeeOperationAdminMixin, admin.ModelAdmin):
     list_display  = ("employee", "task", "level", "last_trained", "updated_at")
     list_filter   = ("level", "task", "employee__line")
     search_fields = ("employee__first_name", "employee__last_name", "task__title")
@@ -663,7 +751,7 @@ class MatrixEntryAdmin(admin.ModelAdmin):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @admin.register(TrainingRecord)
-class TrainingRecordAdmin(ImportExportModelAdmin):
+class TrainingRecordAdmin(ActiveEmployeeOperationAdminMixin, ImportExportModelAdmin):
     resource_class = TrainingRecordResource
 
     def get_readonly_fields(self, request, obj=None):
@@ -802,50 +890,156 @@ class ProductionLineAdmin(admin.ModelAdmin):
 # ADMIN TRAINING APPROVAL REQUEST
 # ═══════════════════════════════════════════════════════════════════════════════
 
+from .services_training_approval import approve_training_request
+
+
 @admin.register(TrainingApprovalRequest)
 class TrainingApprovalRequestAdmin(admin.ModelAdmin):
-    # Files are managed only by the owning leader through the dedicated view.
-    exclude = ("training_plan_image",)
-    readonly_fields = ("training_plan_link",)
 
+    list_display = (
+        "employee",
+        "task",
+        "requested_level",
+        "requested_by",
+        "status_display",
+        "date_requested",
+        "training_plan_link",
+    )
+
+    list_filter = (
+        "approved",
+        "requested_level",
+        "date_requested",
+    )
+
+    search_fields = (
+        "employee__first_name",
+        "employee__last_name",
+        "employee__matricule",
+        "task__title",
+    )
+
+    date_hierarchy = "date_requested"
+
+    ordering = ("-date_requested",)
+
+    list_per_page = 50
+
+    actions = (
+        "approve_selected",
+        "repair_approved",
+    )
+
+    # Les demandes sont créées par les workflows applicatifs.
+    def has_add_permission(self, request):
+        return False
+
+    # Empêcher l'édition directe de la décision et des
+    # informations sensibles.
     def get_readonly_fields(self, request, obj=None):
-        fields = list(super().get_readonly_fields(request, obj))
-        if obj and obj.requires_training_plan:
-            fields += ["approved", "reviewed_by", "reviewed_at", "rejection_reason",
-                       "requested_level", "training_record", "requested_by"]
-        return fields
+        return (
+            "employee",
+            "task",
+            "requested_level",
+            "line",
+            "training_date",
+            "training_record",
+            "requested_by",
+            "date_requested",
+            "approved",
+            "reviewed_by",
+            "reviewed_at",
+            "rejection_reason",
+            "notification_seen",
+            "training_plan_link",
+        )
+
+    def get_exclude(self, request, obj=None):
+        return ("training_plan_image",)
 
     @admin.display(description="Plan de formation")
     def training_plan_link(self, obj):
         if obj and obj.has_training_plan:
-            return format_html('<a href="{}" target="_blank" rel="noopener">Voir le plan</a>',
-                               reverse("training_plan_view", args=[obj.pk]))
-        return "Aucun plan disponible"
+            return format_html(
+                '<a href="{}" target="_blank" rel="noopener">'
+                'Voir le plan</a>',
+                reverse("training_plan_view", args=[obj.pk]),
+            )
 
-    list_display  = (
-        'employee', 'task', 'requested_level',
-        'requested_by', 'status_display', 'date_requested', 'training_plan_link',
-    )
-    list_filter   = ('approved', 'requested_level', 'date_requested')
-    search_fields = ('employee__last_name', 'employee__first_name', 'task__title')
-    date_hierarchy = 'date_requested'
+        return "Aucun plan — dérogation admin possible"
 
-    @admin.display(description='Statut')
+    @admin.display(description="Statut")
     def status_display(self, obj):
         if obj.approved is None:
-            return format_html(
-                '<span style="background:#FEF3C7;color:#92400E;'
-                'padding:3px 8px;border-radius:10px;">⏳ En attente</span>'
+            return "⏳ En attente"
+
+        if obj.approved is True:
+            return "✅ Approuvé"
+
+        return "❌ Refusé"
+
+    def _execute_approvals(self, request, queryset):
+        success = 0
+        errors = []
+
+        if not request.user.is_superuser:
+            self.message_user(
+                request,
+                "Cette dérogation est réservée aux superadministrateurs.",
+                level=message_constants.ERROR,
             )
-        if obj.approved:
-            return format_html(
-                '<span style="background:#D1FAE5;color:#065F46;'
-                'padding:3px 8px;border-radius:10px;">✅ Approuvé</span>'
+            return
+
+        for approval in queryset.order_by("pk"):
+            try:
+                training = approve_training_request(
+                    request_id=approval.pk,
+                    user=request.user,
+                    allow_missing_plan=True,
+                )
+
+            except ValidationError as exc:
+                errors.append(
+                    f"Demande #{approval.pk} : "
+                    + "; ".join(exc.messages)
+                )
+
+            except DatabaseError:
+                errors.append(
+                    f"Demande #{approval.pk} : erreur de base de données."
+                )
+
+            else:
+                success += 1
+
+        if success:
+            self.message_user(
+                request,
+                f"{success} formation(s) synchronisée(s) "
+                "avec la matrice.",
+                level=message_constants.SUCCESS,
             )
-        return format_html(
-            '<span style="background:#FEE2E2;color:#991B1B;'
-            'padding:3px 8px;border-radius:10px;">❌ Refusé</span>'
-        )
+
+        if errors:
+            self.message_user(
+                request,
+                "\n".join(errors[:10]),
+                level=message_constants.ERROR,
+            )
+
+    @admin.action(
+        description="✅ Approuver et synchroniser (plan facultatif)"
+    )
+    def approve_selected(self, request, queryset):
+        pending = queryset.filter(approved__isnull=True)
+        self._execute_approvals(request, pending)
+
+    @admin.action(
+        description="🔄 Réparer les approbations déjà effectuées"
+    )
+    def repair_approved(self, request, queryset):
+        approved = queryset.filter(approved=True)
+        self._execute_approvals(request, approved)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -853,155 +1047,45 @@ class TrainingApprovalRequestAdmin(admin.ModelAdmin):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @admin.register(LineTransfer)
-class LineTransferAdmin(admin.ModelAdmin):
-    list_display = (
-        'transfer_date', 'employee', 'from_line',
-        'to_line', 'transferred_by', 'reason_short',
-    )
-    list_filter   = ('transfer_date', 'from_line', 'to_line')
-    search_fields = ('employee__first_name', 'employee__last_name', 'reason')
-    date_hierarchy = 'transfer_date'
+class LineTransferAdmin(EmployeeAdminWriteErrorsMixin, ActiveEmployeeOperationAdminMixin, admin.ModelAdmin):
+    form = LineTransferAdminForm
+    list_display = ("transfer_date", "employee", "from_line", "to_line", "transferred_by", "reason")
+    list_filter = ("transfer_date", "from_line", "to_line")
+    search_fields = ("employee__first_name", "employee__last_name", "reason")
+    date_hierarchy = "transfer_date"
 
-    fields          = ('employee', 'to_line', 'reason')
-    readonly_fields = ('from_line', 'transfer_date', 'transferred_by')
+    def has_add_permission(self, request):
+        return request.user.is_active and request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return obj is None and request.user.is_active and request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
     def get_fields(self, request, obj=None):
         if obj:
-            return (
-                'employee', 'from_line', 'to_line',
-                'transfer_date', 'transferred_by', 'reason',
-            )
-        return ('employee', 'to_line', 'reason')
+            return ("employee", "from_line", "to_line", "transfer_date", "transferred_by", "reason")
+        return ("employee", "to_line", "new_manager", "reason")
 
     def get_readonly_fields(self, request, obj=None):
-        if obj:
-            return (
-                'employee', 'from_line', 'to_line',
-                'transfer_date', 'transferred_by', 'reason',
-            )
-        return ('from_line', 'transfer_date', 'transferred_by')
-
-    @admin.display(description='Raison')
-    def reason_short(self, obj):
-        if obj.reason:
-            return obj.reason[:50] + '...' if len(obj.reason) > 50 else obj.reason
-        return '-'
+        return self.get_fields(request, obj) if obj else ()
 
     def save_model(self, request, obj, form, change):
-        if not change:
-            employee = obj.employee
-            old_line = employee.line
-            new_line = obj.to_line
-
-            obj.from_line       = old_line
-            obj.transferred_by  = request.user
-            obj.transfer_date   = timezone.now().date()
-
-            super().save_model(request, obj, form, change)
-
-            # Mettre à jour la ligne principale de l'employé
-            employee.line    = new_line
-            employee.manager = new_line.team_leaders.first()
-            employee.save()
-
-            # ✅ NOUVEAU : Mettre à jour visible_lines lors du transfert
-            # Ajouter la nouvelle ligne dans visible_lines
-            employee.visible_lines.add(new_line)
-            # Optionnel : retirer l'ancienne ligne si elle était la seule
-            if old_line:
-                other_visible = employee.visible_lines.exclude(
-                    pk=new_line.pk
-                ).exclude(pk=old_line.pk)
-                if not other_visible.exists():
-                    # L'employé n'était que sur l'ancienne ligne → la retirer
-                    employee.visible_lines.remove(old_line)
-
-            # Mettre à jour les MatrixEntry
-            new_tasks = Task.objects.filter(lines=new_line)
-            MatrixEntry.objects.filter(
-                employee=employee
-            ).exclude(task__in=new_tasks).delete()
-
-            for task in new_tasks:
-                MatrixEntry.objects.get_or_create(
-                    employee=employee,
-                    task=task,
-                    defaults={
-                        'level': 0,
-                        'transfer_date': timezone.now().date(),
-                    }
-                )
-
-            self.message_user(
-                request,
-                f"✅ {employee} transféré : "
-                f"'{old_line or 'Aucune'}' → '{new_line}'"
-            )
-        else:
-            super().save_model(request, obj, form, change)
-
-    def has_delete_permission(self, request, obj=None):
-        return True
+        services_employee_admin.require_employee_superuser(request.user)
+        if change:
+            raise PermissionDenied
+        transfer = services_employee_admin.transfer_employee(
+            employee_id=obj.employee_id, to_line=obj.to_line,
+            manager=form.cleaned_data.get("new_manager"), user=request.user, reason=obj.reason,
+        )
+        obj.__dict__.update(transfer.__dict__)
 
     def delete_model(self, request, obj):
-        employee      = obj.employee
-        all_transfers = LineTransfer.objects.filter(
-            employee=employee
-        ).order_by('transfer_date')
-        last_transfer = all_transfers.last()
-
-        if last_transfer and last_transfer.id == obj.id:
-            previous_line = obj.from_line
-            super().delete_model(request, obj)
-
-            employee.line = previous_line
-            if previous_line:
-                employee.manager = previous_line.team_leaders.first()
-                # ✅ NOUVEAU : Restaurer visible_lines
-                employee.visible_lines.add(previous_line)
-                employee.visible_lines.remove(obj.to_line)
-            else:
-                employee.manager = None
-            employee.save()
-
-            if previous_line:
-                prev_tasks = Task.objects.filter(lines=previous_line)
-                MatrixEntry.objects.filter(
-                    employee=employee
-                ).exclude(task__in=prev_tasks).delete()
-                for task in prev_tasks:
-                    MatrixEntry.objects.get_or_create(
-                        employee=employee, task=task,
-                        defaults={
-                            'level': 0,
-                            'transfer_date': timezone.now().date(),
-                        }
-                    )
-            else:
-                MatrixEntry.objects.filter(employee=employee).delete()
-
-            self.message_user(
-                request,
-                f"✅ Transfert annulé. "
-                f"{employee} restauré à '{previous_line or 'Aucune ligne'}'",
-                level=message_constants.SUCCESS
-            )
-        else:
-            super().delete_model(request, obj)
-            self.message_user(
-                request,
-                "⚠️ Transfert supprimé de l'historique.",
-                level=message_constants.WARNING
-            )
+        raise PermissionDenied
 
     def delete_queryset(self, request, queryset):
-        count = queryset.count()
-        super().delete_queryset(request, queryset)
-        self.message_user(
-            request,
-            f"⚠️ {count} transfert(s) supprimé(s) de l'historique.",
-            level=message_constants.WARNING
-        )
+        raise PermissionDenied
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1009,7 +1093,7 @@ class LineTransferAdmin(admin.ModelAdmin):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @admin.register(RequalificationRecord)
-class RequalificationRecordAdmin(admin.ModelAdmin):
+class RequalificationRecordAdmin(ActiveEmployeeOperationAdminMixin, admin.ModelAdmin):
     readonly_fields = ('approval_request', 'training_record')
 
     def has_add_permission(self, request):
@@ -1137,12 +1221,12 @@ class RequalificationRecordAdmin(admin.ModelAdmin):
 
     @admin.action(description='✓ Marquer comme Réussi')
     def mark_as_pass(self, request, queryset):
-        count = queryset.update(result='PASS')
+        count = queryset.filter(employee__is_active=True).update(result='PASS')
         self.message_user(request, f'{count} requalification(s) marquée(s) comme réussie(s).')
 
     @admin.action(description='⟳ Marquer comme À reformer')
     def mark_as_retrain(self, request, queryset):
-        count = queryset.update(result='RETRAIN')
+        count = queryset.filter(employee__is_active=True).update(result='RETRAIN')
         self.message_user(request, f'{count} requalification(s) marquée(s) à reformer.')
 
     @admin.action(description='📥 Exporter en CSV')
@@ -1244,6 +1328,14 @@ class RequalificationApprovalRequestAdmin(admin.ModelAdmin):
 
 class EmployeeProfileInline(admin.StackedInline):
     model               = Employee
+    show_change_link = True
+    readonly_fields = ("first_name", "last_name", "matricule", "line", "manager", "hire_date", "visible_lines", "is_active")
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
     can_delete          = False
     verbose_name        = "Profil Employé"
     verbose_name_plural = "Profil Employé"
@@ -1255,6 +1347,7 @@ class EmployeeProfileInline(admin.StackedInline):
             'fields': (
                 'first_name', 'last_name', 'matricule',
                 'line', 'manager', 'hire_date', 'visible_lines',
+                'is_active',
             ),
         }),
     )
@@ -1267,6 +1360,23 @@ class EmployeeProfileInline(admin.StackedInline):
 
 class CustomUserAdmin(BaseUserAdmin):
     inlines = [EmployeeProfileInline]
+
+    def has_delete_permission(self, request, obj=None):
+        if obj and not request.user.is_superuser and Employee.objects.filter(Q(user=obj) | Q(manager=obj)).exists():
+            return False
+        return super().has_delete_permission(request, obj)
+
+    def delete_model(self, request, obj):
+        if not self.has_delete_permission(request, obj):
+            raise PermissionDenied
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        if not request.user.is_superuser and Employee.objects.filter(
+            Q(user__in=queryset) | Q(manager__in=queryset),
+        ).exists():
+            raise PermissionDenied
+        super().delete_queryset(request, queryset)
 
     list_display = [
         'username', 'email', 'first_name', 'last_name',
@@ -1323,7 +1433,7 @@ class QualityProfileAdmin(admin.ModelAdmin):
 
 
 @admin.register(LineTransferApprovalRequest)
-class LineTransferApprovalRequestAdmin(admin.ModelAdmin):
+class LineTransferApprovalRequestAdmin(ActiveEmployeeOperationAdminMixin, admin.ModelAdmin):
     list_display = [
         'employee',
         'from_line',

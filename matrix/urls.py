@@ -4,6 +4,8 @@ from .views import CustomLoginView, EmployeeViewSet, TaskViewSet, MatrixEntryVie
 from django.contrib.auth import views as auth_views
 from . import views
 from . import views_training_questions
+from .views_training_bulk import historical_training_bulk, historical_training_bulk_options
+from .views_leader_training_bulk import leader_historical_bulk, leader_historical_bulk_options
 
 router = DefaultRouter()
 router.register(r'employees', EmployeeViewSet)
@@ -11,6 +13,8 @@ router.register(r'tasks', TaskViewSet)
 router.register(r'entries', MatrixEntryViewSet)
 
 urlpatterns = [
+    path("supervisor/leader-historical-bulk/", leader_historical_bulk, name="leader_historical_bulk"),
+    path("supervisor/leader-historical-bulk/options/", leader_historical_bulk_options, name="leader_historical_bulk_options"),
     path("requalification/<int:request_id>/plan/", views.requalification_plan_view, name="requalification_plan_view"),
     path("requalification/<int:request_id>/plan/image/", views.requalification_plan_image, name="requalification_plan_image"),
     path("training-requests/", views.training_requests_list, name="training_requests_list"),
@@ -32,6 +36,8 @@ urlpatterns = [
     path("employees/<int:pk>/edit/", views.employee_update, name="employee_update"),
     path("employees/<int:pk>/delete/", views.employee_delete, name="employee_delete"),
     path("trainingrecords/", views.training_record_list, name="training_record_list"),
+    path("trainingrecords/historical-bulk/", historical_training_bulk, name="historical_training_bulk"),
+    path("trainingrecords/historical-bulk/options/", historical_training_bulk_options, name="historical_training_bulk_options"),
     path("trainingrecords/add/", views.training_record_create, name="training_record_create"),
     path("trainingrecords/<int:pk>/edit/", views.training_record_update, name="training_record_update"),
     path("trainingrecords/<int:pk>/delete/", views.training_record_delete, name="training_record_delete"),
@@ -57,6 +63,7 @@ urlpatterns = [
     path('ajax/get-tasks-by-employee/', views.get_tasks_by_employee, name='get_tasks_by_employee'),
     path('rh/employees/create/', views.rh_employee_create, name='rh_employee_create'),
     path('rh/employees/<int:pk>/edit/', views.rh_employee_update, name='rh_employee_update'),
+    path('rh/employees/<int:pk>/reactivate/', views.rh_employee_reactivate, name='rh_employee_reactivate'),
     path('rh/employees/<int:pk>/delete/', views.rh_employee_delete, name='rh_employee_delete'),
     path('rh/export/excel/', views.export_dashboard_excel, name='export_dashboard_excel'),
     path('rh/export/pdf/', views.export_dashboard_pdf, name='export_dashboard_pdf'),

@@ -322,6 +322,133 @@
         .animate-fade-in {
             animation: fadeIn 0.3s ease-out forwards;
         }
+        
+/* CONTENEUR */
+.transfer-operator-field {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+}
+
+/* LABEL */
+.operator-search-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #64748b;
+}
+
+/* SEARCH WRAPPER */
+.operator-search-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+}
+
+/* SEARCH ICON */
+.operator-search-icon {
+    position: absolute;
+    left: 15px;
+    color: #94a3b8;
+    font-size: 15px;
+    pointer-events: none;
+}
+
+/* SEARCH INPUT */
+.operator-search-input {
+    width: 100%;
+    height: 48px;
+    padding: 0 42px;
+    border: 1px solid #dbe3ee;
+    border-radius: 12px;
+    background: #f8fafc;
+    font-size: 14px;
+    color: #1e293b;
+    outline: none;
+    transition: all 0.25s ease;
+}
+
+.operator-search-input::placeholder {
+    color: #94a3b8;
+}
+
+.operator-search-input:hover {
+    border-color: #93c5fd;
+    background: #fff;
+}
+
+.operator-search-input:focus {
+    border-color: #2563eb;
+    background: #fff;
+    box-shadow: 0 0 0 4px rgba(37,99,235,.1);
+}
+
+/* SELECT WRAPPER */
+.operator-select-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.operator-select-wrapper > .fa-users {
+    position: absolute;
+    left: 15px;
+    color: #64748b;
+    pointer-events: none;
+    z-index: 1;
+}
+
+.operator-select {
+    width: 100%;
+    height: 48px;
+    padding: 0 42px;
+    border: 1px solid #dbe3ee;
+    border-radius: 12px;
+    background: #fff;
+    color: #334155;
+    font-size: 14px;
+    cursor: pointer;
+    appearance: none;
+    outline: none;
+    transition: all 0.2s ease;
+}
+
+.operator-select:focus {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 4px rgba(37,99,235,.1);
+}
+
+.select-arrow {
+    position: absolute;
+    right: 15px;
+    color: #64748b;
+    pointer-events: none;
+}
+
+/* HELPTEXT */
+.operator-helptext {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #64748b;
+    margin: 0;
+}
+
+.operator-helptext i {
+    color: #3b82f6;
+}
+
+/* RESPONSIVE */
+@media (max-width: 768px) {
+    .operator-search-input,
+    .operator-select {
+        height: 46px;
+        font-size: 13px;
+    }
+}
+
     </style>
 </head>
 <body>
@@ -436,32 +563,75 @@
                             Sélection de l'opérateur
                         </h3>
 
-                        <div class="form-field">
-                            <label for="employeeSelect" class="required">
-                                Opérateur à transférer
-                            </label>
-                            <select name="employee_id" id="employeeSelect" required>
-                                <option value="">-- Sélectionnez un opérateur --</option>
-                                {% for emp in my_employees %}
-                                <option value="{{ emp.id }}"
-                                        data-name="{{ emp.first_name }} {{ emp.last_name }}"
-                                        data-matricule="{{ emp.matricule }}"
-                                        data-line="{{ emp.line.name|default:'Non assigné' }}"
-                                        data-line-id="{{ emp.line.id|default:'' }}"
-                                        data-line-code="{{ emp.line.code|default:'—' }}">
-                                    {{ emp.last_name }} {{ emp.first_name }}
-                                    ({{ emp.matricule }})
-                                    — {{ emp.line.code|default:'—' }}
-                                </option>
-                                {% empty %}
-                                <option value="" disabled>Aucun opérateur disponible</option>
-                                {% endfor %}
-                            </select>
-                            <p class="helptext">
-                                <i class="fas fa-info-circle"></i>
-                                Sélectionnez l'opérateur que vous souhaitez transférer
-                            </p>
-                        </div>
+                        
+<div class="form-field transfer-operator-field">
+
+    <label for="employeeSelect" class="required">
+        <i class="fas fa-user-hard-hat"></i>
+        Opérateur à transférer
+    </label>
+
+    <label for="transfer-operator-search"
+           class="operator-search-label">
+        Rechercher par matricule
+    </label>
+
+    <div class="operator-search-wrapper">
+        <i class="fas fa-search operator-search-icon"></i>
+
+        <input
+            type="search"
+            id="transfer-operator-search"
+            class="operator-search-input"
+            data-operator-search="employeeSelect"
+            placeholder="Ex : 1234"
+            autocomplete="off"
+            aria-controls="employeeSelect"
+        >
+    </div>
+
+    <div class="operator-select-wrapper">
+        
+
+        <select name="employee_id"
+                id="employeeSelect"
+                class="operator-select"
+                required>
+
+            <option value="">
+                -- Sélectionnez un opérateur --
+            </option>
+
+            {% for emp in my_employees %}
+            <option
+                value="{{ emp.id }}"
+                data-name="{{ emp.first_name }} {{ emp.last_name }}"
+                data-matricule="{{ emp.matricule }}"
+                data-line="{{ emp.line.name|default:'Non assigné' }}"
+                data-line-id="{{ emp.line.id|default:'' }}"
+                data-line-code="{{ emp.line.code|default:'—' }}"
+            >
+                {{ emp.last_name }} {{ emp.first_name }}
+                ({{ emp.matricule }})
+                — {{ emp.line.code|default:'—' }}
+            </option>
+            {% empty %}
+            <option value="" disabled>
+                Aucun opérateur disponible
+            </option>
+            {% endfor %}
+
+        </select>
+        
+    </div>
+
+    <p class="helptext operator-helptext">
+        <i class="fas fa-info-circle"></i>
+        Sélectionnez l'opérateur que vous souhaitez transférer.
+    </p>
+
+</div>
+
 
                         <!-- Employee Info Card -->
                         <div class="employee-info-card hidden" id="employeeInfoCard">
@@ -917,13 +1087,11 @@
             chefInfoCard.classList.remove('hidden');
 
             // Remplir les lignes du chef
-            const availableLines = selectedChef.lines.filter(
-                l => !selectedEmployee || l.id !== selectedEmployee.lineId
-            );
+            const availableLines = selectedChef.lines;
 
             if (availableLines.length === 0) {
                 lineSelect.innerHTML =
-                    '<option value="">Aucune ligne disponible (même ligne actuelle)</option>';
+                    '<option value="">Aucune ligne disponible</option>';
                 return;
             }
 
@@ -1003,5 +1171,6 @@
         });
     </script>
 
+<script src="{% static 'matrix/js/operator-search.js' %}"></script>
 </body>
 </html>

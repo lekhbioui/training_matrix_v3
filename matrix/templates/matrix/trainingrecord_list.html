@@ -223,31 +223,53 @@
         <div class="card">
             <!-- Search Bar -->
             <div class="px-6 py-4 border-b border-gray-200">
-                <div class="flex flex-col sm:flex-row gap-4">
+                <form id="recordFilters" class="flex flex-col lg:flex-row lg:items-end gap-4">
                     <div class="flex-1 relative">
                         <input type="text" 
                                placeholder="Rechercher un enregistrement..." 
                                class="search-input"
+                               aria-label="Rechercher un enregistrement"
                                id="searchInput">
                         <i class="fas fa-search absolute left-3 top-2.5 text-gray-400"></i>
                     </div>
-                    <!-- <div class="flex gap-2">
-                        <button class="btn bg-white text-gray-700 border border-gray-300 hover:bg-gray-50">
-                            <i class="fas fa-filter"></i>
-                            Filtrer
-                        </button>
-                        <button class="btn bg-white text-gray-700 border border-gray-300 hover:bg-gray-50">
-                            <i class="fas fa-download"></i>
-                            Exporter
-                        </button>
-                    </div> -->
-                </div>
+                    <label class="text-sm font-medium">
+                        Opérateur
+                        <select id="operatorFilter" class="block w-full mt-1 rounded border border-gray-300 bg-white px-3 py-2">
+                            <option value="">Tous les opérateurs</option>
+                            {% for operator in operators %}
+                            <option value="{{ operator.pk }}">{{ operator.last_name }} {{ operator.first_name }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label class="text-sm font-medium">
+                        Ligne
+                        <select id="lineFilter" class="block w-full mt-1 rounded border border-gray-300 bg-white px-3 py-2">
+                            <option value="">Toutes les lignes</option>
+                            {% for line in lines %}
+                            <option value="{{ line.pk }}">{{ line.name }} ({{ line.code }})</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label class="text-sm font-medium">
+                        Niveau
+                        <select id="levelFilter" class="block w-full mt-1 rounded border border-gray-300 bg-white px-3 py-2">
+                            <option value="">Tous les niveaux</option>
+                            {% for value, label in level_choices %}
+                            <option value="{{ value }}">{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <button type="button" id="resetFilters" class="btn bg-white text-gray-700 border border-gray-300 hover:bg-gray-50">
+                        Réinitialiser
+                    </button>
+                </form>
             </div>
 
             <!-- Records List -->
             <div class="divide-y divide-gray-200">
                 {% for record in records %}
-                <div class="record-item">
+                <div class="record-item" data-operator="{{ record.employee_id }}" data-level="{{ record.level }}"
+                     data-lines="{% for line in record.lines.all %}{{ line.pk }}{% if not forloop.last %} {% endif %}{% endfor %}">
                     <div class="flex items-center justify-between">
                         <div class="flex-1 min-w-0">
                             <div class="flex items-center gap-4">
@@ -282,7 +304,7 @@
                                                 <i class="fas fa-user-check text-xs"></i>
                                                 Autonome
                                             </span>
-                                        {% elif record.level == 2 %}
+                                        {% elif record.level == 2 or record.level == 3 %}
                                             <span class="badge badge-u">
                                                 <i class="fas fa-user-graduate text-xs"></i>
                                                 Formateur
@@ -306,18 +328,18 @@
                         </div>
                         
                         <!-- Actions -->
-                        <!-- <div class="flex items-center gap-2 ml-4">
+                        <div class="flex items-center gap-2 ml-4">
                             <a href="{% url 'training_record_update' record.pk %}" 
                                class="action-btn action-btn-edit">
                                 <i class="fas fa-edit mr-1"></i>
                                 Modifier
                             </a>
-                            <a href="{% url 'training_record_delete' record.pk %}" 
+                            <!-- <a href="{% url 'training_record_delete' record.pk %}" 
                                class="action-btn action-btn-delete">
                                 <i class="fas fa-trash mr-1"></i>
                                 Supprimer
-                            </a>
-                        </div> -->
+                            </a> -->
+                        </div>
                     </div>
                 </div>
                 {% empty %}
@@ -333,13 +355,16 @@
                     </div>
                 </div>
                 {% endfor %}
+                {% if records %}
+                <p id="noMatchingRecords" class="px-6 py-12 text-center text-gray-500" hidden>Aucun enregistrement ne correspond aux filtres.</p>
+                {% endif %}
             </div>
 
             <!-- Pagination -->
             {% if records %}
             <div class="px-6 py-3 border-t border-gray-200 flex items-center justify-between">
-                <div class="text-sm text-gray-700">
-                    Affichage de <span class="font-medium">{{ records|length }}</span> résultat(s)
+                <div class="text-sm text-gray-700" aria-live="polite">
+                    Affichage de <span id="visibleRecordCount" class="font-medium">{{ records|length }}</span> résultat(s)
                 </div>
                 <div class="flex gap-1">
                     <button class="px-3 py-1 border border-gray-300 rounded text-sm hover:bg-gray-50" disabled>
@@ -355,17 +380,45 @@
         </div>
     </div>
 
-    <!-- JavaScript pour la recherche -->
     <script>
-        document.getElementById('searchInput').addEventListener('keyup', function() {
-            const searchValue = this.value.toLowerCase();
-            const recordItems = document.querySelectorAll('.record-item');
-            
+        const filterForm = document.getElementById('recordFilters');
+        const searchInput = document.getElementById('searchInput');
+        const operatorFilter = document.getElementById('operatorFilter');
+        const lineFilter = document.getElementById('lineFilter');
+        const levelFilter = document.getElementById('levelFilter');
+        const recordItems = document.querySelectorAll('.record-item');
+        const visibleRecordCount = document.getElementById('visibleRecordCount');
+        const noMatchingRecords = document.getElementById('noMatchingRecords');
+
+        function filterRecords() {
+            const searchValue = searchInput.value.toLowerCase();
+            const operator = operatorFilter.value;
+            const line = lineFilter.value;
+            const level = levelFilter.value;
+            let visibleCount = 0;
             recordItems.forEach(item => {
-                const text = item.textContent.toLowerCase();
-                item.style.display = text.includes(searchValue) ? '' : 'none';
+                const matches = item.textContent.toLowerCase().includes(searchValue)
+                    && (!operator || item.dataset.operator === operator)
+                    && (!line || item.dataset.lines.split(' ').includes(line))
+                    && (!level || item.dataset.level === level);
+                item.hidden = !matches;
+                visibleCount += Number(matches);
             });
+
+            if (visibleRecordCount) {
+                visibleRecordCount.textContent = visibleCount;
+                noMatchingRecords.hidden = visibleCount !== 0;
+            }
+        }
+
+        searchInput.addEventListener('input', filterRecords);
+        filterForm.addEventListener('change', filterRecords);
+        filterForm.addEventListener('submit', event => event.preventDefault());
+        document.getElementById('resetFilters').addEventListener('click', () => {
+            filterForm.reset();
+            filterRecords();
         });
+        filterRecords();
     </script>
 </body>
 </html>

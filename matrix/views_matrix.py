@@ -2,7 +2,7 @@ from django.shortcuts import render
 from .models import Employee, Task, MatrixEntry
 
 def matrix_view(request):
-    employees = Employee.objects.all()
+    employees = Employee.active_objects.all()
     tasks = Task.objects.order_by("order")
     entry_map = {(e.task_id, e.employee_id): e for e in MatrixEntry.objects.all()}
 

@@ -81,6 +81,10 @@ class TrainingRecordResource(resources.ModelResource):
 
     def before_import_row(self, row, row_number=None, **kwargs):
         """Normaliser le niveau et stocker line_code"""
+        matricule = str(row.get("employee_matricule", "")).strip().upper()
+        row["employee_matricule"] = matricule
+        if Employee.objects.filter(matricule__iexact=matricule, is_active=False).exists():
+            raise ValueError("Opérateur inactif : réactivation RH requise avant import.")
         # Normaliser le niveau
         level_mapping = {'I': '0', 'i': '0', 'L': '1', 'l': '1', 'U': '3', 'u': '3'}
         if 'level' in row and str(row['level']).strip() in level_mapping:

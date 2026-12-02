@@ -64,7 +64,33 @@ class ProductionLine(models.Model):
 
 # models.py
 
+class EmployeeQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        assignments = {"line", "line_id", "manager", "manager_id", "user", "user_id"}
+        if assignments.intersection(kwargs):
+            from django.db import connections
+            with transaction.atomic(using=self.db):
+                if connections[self.db].vendor == "sqlite":
+                    super().update(is_active=models.F("is_active"))
+                else:
+                    list(self.select_for_update().values_list("pk", flat=True))
+                if self.filter(is_active=False).exists():
+                    raise ValidationError("Réactivez l'opérateur avant de modifier son affectation ou son compte lié.")
+                return super().update(**kwargs)
+        return super().update(**kwargs)
+
+
+class ActiveEmployeeManager(models.Manager.from_queryset(EmployeeQuerySet)):
+    def get_queryset(self):
+        return super().get_queryset().filter(is_active=True)
+
+
 class Employee(models.Model):
+    # Keep the default manager unfiltered for identity and historical access.
+    objects = EmployeeQuerySet.as_manager()
+    active_objects = ActiveEmployeeManager()
+    is_active = models.BooleanField(default=True, verbose_name="Actif")
+
     first_name = models.CharField(max_length=100)
     last_name  = models.CharField(max_length=100)
     matricule  = models.CharField(max_length=50, unique=True)
@@ -108,6 +134,39 @@ class Employee(models.Model):
             "et peut être retrouvé par matricule par les chefs."
         )
     )
+
+    def validate_inactive_assignment(self, previous=None):
+        if not self.pk or self._state.adding:
+            return
+        if previous is None:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "is_active", "line_id", "manager_id", "user_id",
+            ).first()
+        if previous and not previous["is_active"]:
+            for field in ("line", "manager", "user"):
+                if getattr(self, field + "_id") != previous[field + "_id"]:
+                    raise ValidationError("Réactivez l'opérateur avant de modifier son affectation ou son compte lié.")
+        if previous and self.is_active != previous["is_active"]:
+            raise ValidationError("Utilisez la gestion RH pour modifier le statut de l'opérateur.")
+
+    def clean(self):
+        super().clean()
+        self.validate_inactive_assignment()
+
+    def save(self, *args, **kwargs):
+        # Recheck under the row lock: a form may predate the deactivation.
+        with transaction.atomic(using=kwargs.get("using") or self._state.db):
+            if self.pk and not self._state.adding:
+                from django.db import connections
+                database = kwargs.get("using") or self._state.db or "default"
+                rows = type(self).objects.using(database).filter(pk=self.pk)
+                if connections[database].vendor == "sqlite":
+                    rows.update(is_active=models.F("is_active"))
+                previous = rows.select_for_update().values(
+                    "is_active", "line_id", "manager_id", "user_id",
+                ).first()
+                self.validate_inactive_assignment(previous)
+            return super().save(*args, **kwargs)
 
     def __str__(self):
         return (

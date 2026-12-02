@@ -1,0 +1,438 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saisie historique groupée des chefs d'équipe</title>
+<link rel="icon" href="{% static 'images/logo.png' %}">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#f6f8fb;--surface:#ffffff;--surface-2:#fafbfd;
+  --border:#e4e8ef;--border-strong:#d1d9e3;
+  --text:#0f172a;--text-muted:#64748b;--text-subtle:#94a3b8;
+  --primary:#2563eb;--primary-hover:#1d4ed8;--primary-soft:#eff4ff;
+  --success:#10b981;--success-soft:#ecfdf5;--success-border:#a7f3d0;
+  --warning:#f59e0b;--warning-soft:#fffbeb;--warning-border:#fde68a;
+  --danger:#ef4444;--danger-soft:#fef2f2;--danger-border:#fecaca;
+  --info:#0ea5e9;--info-soft:#f0f9ff;--info-border:#bae6fd;
+  --radius:10px;--radius-lg:14px;--radius-sm:6px;
+  --shadow-sm:0 1px 2px rgba(15,23,42,.04);
+  --shadow:0 1px 3px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.04);
+  --shadow-lg:0 10px 30px -8px rgba(15,23,42,.12),0 4px 10px -4px rgba(15,23,42,.08);
+  --transition:all .18s cubic-bezier(.4,0,.2,1);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--bg);color:var(--text);
+  font-family:'Inter',system-ui,-apple-system,sans-serif;
+  font-size:14px;line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  min-height:100vh;
+}
+
+/* Top bar */
+.topbar{
+  background:var(--surface);
+  border-bottom:1px solid var(--border);
+  padding:14px 32px;
+  display:flex;align-items:center;justify-content:space-between;
+  position:sticky;top:0;z-index:50;
+  backdrop-filter:blur(8px);
+}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;color:var(--text)}
+.brand-dot{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,#2563eb,#7c3aed);display:grid;place-items:center;color:white;font-weight:700;font-size:13px}
+.breadcrumb{color:var(--text-muted);font-size:13px}
+.breadcrumb span{color:var(--text-subtle);margin:0 8px}
+
+main{max-width:1200px;margin:0 auto;padding:32px 24px 64px}
+
+/* Header */
+.page-header{
+  display:flex;align-items:flex-start;justify-content:space-between;
+  gap:24px;margin-bottom:32px;flex-wrap:wrap;
+}
+.eyebrow{
+  display:inline-flex;align-items:center;gap:6px;
+  color:var(--primary);font-size:11px;font-weight:600;
+  letter-spacing:.1em;text-transform:uppercase;
+  background:var(--primary-soft);padding:5px 10px;border-radius:999px;
+  margin-bottom:12px;
+}
+h1{font-size:28px;font-weight:700;margin:0 0 8px;letter-spacing:-.02em;color:var(--text)}
+.subtitle{color:var(--text-muted);font-size:15px;margin:0;max-width:620px}
+
+/* Buttons */
+.btn{
+  display:inline-flex;align-items:center;gap:8px;
+  border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  padding:9px 16px;font:500 14px 'Inter',sans-serif;
+  background:var(--surface);color:var(--text);
+  text-decoration:none;cursor:pointer;transition:var(--transition);
+  white-space:nowrap;
+}
+.btn:hover{background:var(--surface-2);border-color:var(--text-subtle);transform:translateY(-1px);box-shadow:var(--shadow)}
+.btn-primary{background:var(--primary);color:white;border-color:var(--primary)}
+.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:white}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--text-muted)}
+.btn-ghost:hover{background:var(--surface);color:var(--text)}
+
+/* Cards */
+.card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius-lg);
+  box-shadow:var(--shadow-sm);
+  margin-bottom:24px;overflow:hidden;
+  transition:var(--transition);
+}
+.card:hover{box-shadow:var(--shadow)}
+.card-header{
+  padding:20px 24px;
+  border-bottom:1px solid var(--border);
+  display:flex;align-items:center;gap:12px;
+  background:var(--surface-2);
+}
+.card-body{padding:24px}
+.step-number{
+  width:28px;height:28px;border-radius:8px;
+  background:var(--primary);color:white;
+  display:grid;place-items:center;
+  font-weight:600;font-size:13px;flex-shrink:0;
+}
+h2{font-size:16px;font-weight:600;margin:0;color:var(--text)}
+.card-header-text{flex:1}
+.card-header-sub{font-size:13px;color:var(--text-muted);margin-top:2px}
+
+/* Alerts */
+.alert{
+  padding:14px 16px;border-radius:var(--radius);
+  display:flex;gap:12px;align-items:flex-start;
+  margin-bottom:20px;font-size:13.5px;line-height:1.55;
+  border:1px solid;
+}
+.alert-icon{flex-shrink:0;width:18px;height:18px;margin-top:1px}
+.alert-info{background:var(--info-soft);border-color:var(--info-border);color:#075985}
+.alert-success{background:var(--success-soft);border-color:var(--success-border);color:#065f46}
+.alert-warning{background:var(--warning-soft);border-color:var(--warning-border);color:#92400e}
+.alert-error{background:var(--danger-soft);border-color:var(--danger-border);color:#991b1b}
+
+/* Chiefs selection */
+.chiefs{
+  max-height:300px;overflow:auto;
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:8px;background:var(--surface-2);
+}
+.chiefs::-webkit-scrollbar{width:8px}
+.chiefs::-webkit-scrollbar-track{background:transparent}
+.chiefs::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+.chiefs label{
+  display:flex;align-items:center;gap:10px;
+  padding:8px 12px;border-radius:var(--radius-sm);
+  font-weight:400;margin:0;cursor:pointer;
+  transition:background .15s;
+}
+.chiefs label:hover{background:var(--primary-soft)}
+
+/* Form */
+label{display:block;font-weight:500;font-size:13px;color:var(--text);margin-bottom:6px}
+input[type=checkbox]{accent-color:var(--primary);width:16px;height:16px;cursor:pointer}
+select,input[type=date],input[type=text],textarea{
+  width:100%;padding:9px 12px;
+  border:1px solid var(--border-strong);
+  border-radius:var(--radius-sm);
+  background:var(--surface);
+  font:14px 'Inter',sans-serif;color:var(--text);
+  transition:var(--transition);
+}
+select:hover,input:hover{border-color:var(--text-subtle)}
+select:focus,input:focus,textarea:focus{
+  outline:none;border-color:var(--primary);
+  box-shadow:0 0 0 3px rgba(37,99,235,.12);
+}
+
+/* Grid */
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+
+/* Event rows */
+.event{
+  background:var(--surface-2);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:18px;margin-bottom:14px;
+  transition:var(--transition);
+}
+.event:hover{border-color:var(--border-strong);box-shadow:var(--shadow-sm)}
+.event-checks{
+  display:flex;gap:20px;flex-wrap:wrap;
+  margin-top:14px;padding-top:14px;
+  border-top:1px dashed var(--border);
+}
+.event-checks label{
+  display:flex;align-items:center;gap:8px;
+  font-weight:400;font-size:13px;color:var(--text-muted);margin:0;
+}
+
+/* Actions */
+.actions{
+  display:flex;gap:10px;flex-wrap:wrap;
+  margin-top:24px;padding-top:20px;
+  border-top:1px solid var(--border);
+}
+
+/* Preview table */
+.scroll{overflow:auto;border:1px solid var(--border);border-radius:var(--radius)}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+thead{background:var(--surface-2)}
+th{
+  text-align:left;padding:12px 16px;
+  font-weight:600;font-size:12px;
+  color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;
+  border-bottom:1px solid var(--border);
+}
+td{padding:12px 16px;border-bottom:1px solid var(--border);color:var(--text)}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--surface-2)}
+
+/* Badges */
+.badge{
+  display:inline-flex;align-items:center;
+  padding:3px 8px;border-radius:999px;
+  font-size:11px;font-weight:600;
+  background:var(--primary-soft);color:var(--primary);
+}
+.badge-success{background:var(--success-soft);color:#065f46}
+.badge-warning{background:var(--warning-soft);color:#92400e}
+
+/* Inline warnings in cells */
+.inline-warning{
+  display:inline-block;margin-top:4px;
+  padding:4px 8px;border-radius:4px;
+  background:var(--warning-soft);color:#92400e;
+  font-size:12px;border:1px solid var(--warning-border);
+}
+.inline-error{color:var(--danger);font-size:12px;margin-top:4px}
+
+/* Errorlist */
+.errorlist{
+  color:var(--danger);font-size:12px;
+  list-style:none;padding:0;margin:6px 0 0;
+}
+
+/* Responsive */
+@media(max-width:900px){
+  .grid{grid-template-columns:repeat(2,1fr)}
+  main{padding:24px 16px 48px}
+  .topbar{padding:12px 16px}
+}
+@media(max-width:500px){
+  .grid{grid-template-columns:1fr}
+  .card-body{padding:18px}
+  h1{font-size:22px}
+}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="brand-dot">TM</div>
+    <span>Training Matrix</span>
+    <span class="breadcrumb"><span>›</span> Supervision <span>›</span> Saisie groupée</span>
+  </div>
+  <a class="btn btn-ghost" href="{% url 'employee_list_rh' %}">← Retour à la liste</a>
+</div>
+
+<main>
+  <div class="page-header">
+    <div>
+      <div class="eyebrow">● Training Matrix · Supervision</div>
+      <h1>Saisie historique groupée des chefs d'équipe</h1>
+      <p class="subtitle">Enregistrez les formations antérieures de plusieurs chefs d'équipe en une seule opération avec leurs dates réelles.</p>
+    </div>
+    <a class="btn" href="{% url 'employee_list_rh' %}">Retour à la liste</a>
+  </div>
+
+  <div class="alert alert-info">
+    <svg class="alert-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2h-1V9z" clip-rule="evenodd"/></svg>
+    <div>
+      <strong>Approbation directe</strong> selon le circuit actuel : aucune demande RH ni questionnaire. Chaque formation s'applique à tous les chefs sélectionnés qui doivent gérer sa ligne.
+      <br>Délais <strong>I → L</strong> : 7 jours · <strong>L → U</strong> : 21 jours. Une dérogation ne permet jamais une date future, un doublon ou une ligne non associée.
+      <br>Limites : <strong>20 lignes</strong> de formation et <strong>200 enregistrements</strong> individuels.
+    </div>
+  </div>
+
+  {% if batch_error %}
+  <div class="alert alert-error" role="alert">
+    <svg class="alert-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-3a1 1 0 00-.867.5 1 1 0 11-1.731-1A3 3 0 0113 8a3.001 3.001 0 01-2 2.83V11a1 1 0 11-2 0v-1a1 1 0 011-1 1 1 0 100-2zm0 8a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/></svg>
+    <div>{{ batch_error }}</div>
+  </div>
+  {% endif %}
+
+  <form method="post" id="leader-bulk-form" data-options-url="{% url 'leader_historical_bulk_options' %}">
+    {% csrf_token %}
+
+    <!-- Step 1 -->
+    <section class="card">
+      <div class="card-header">
+        <div class="step-number">1</div>
+        <div class="card-header-text">
+          <h2>Sélectionner les chefs actifs</h2>
+          <div class="card-header-sub">Cochez les chefs d'équipe concernés par cette saisie</div>
+        </div>
+      </div>
+      <div class="card-body">
+        {{ selection.non_field_errors }}
+        {{ selection.employees.errors }}
+        <div class="chiefs" id="leader-selection">{{ selection.employees }}</div>
+      </div>
+    </section>
+
+    <!-- Step 2 -->
+    <section class="card">
+      <div class="card-header">
+        <div class="step-number">2</div>
+        <div class="card-header-text">
+          <h2>Renseigner les anciennes formations</h2>
+          <div class="card-header-sub">Seules les lignes communes aux chefs sélectionnés sont proposées</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <p id="leader-options-status" role="status" aria-live="polite" style="color:var(--text-muted);margin:0 0 16px;font-size:13px">
+          Sélectionnez les chefs pour afficher leurs lignes communes.
+        </p>
+        <noscript>
+          <div class="alert alert-warning">Sans JavaScript, cliquez sur « Vérifier et afficher l'aperçu » après le choix des chefs puis des lignes.</div>
+        </noscript>
+
+        {{ events.management_form }}
+        {{ events.non_form_errors }}
+
+        <div id="leader-event-rows">
+          {% for event in events %}
+          <article class="event">
+            {{ event.non_field_errors }}
+            <div class="grid">
+              {% for field in event %}
+                {% if field.name != 'DELETE' and field.name != 'note' and field.name != 'force_save' %}
+                <div>
+                  <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                  {{ field }}
+                  {{ field.errors }}
+                </div>
+                {% endif %}
+              {% endfor %}
+            </div>
+            <div class="event-checks">
+              <label>{{ event.force_save }} {{ event.force_save.label }}</label>
+              <label>{{ event.DELETE }} Retirer cette formation</label>
+            </div>
+          </article>
+          {% endfor %}
+        </div>
+
+        <template id="leader-empty-event">
+          <article class="event">
+            <div class="grid">
+              {% for field in events.empty_form %}
+                {% if field.name != 'DELETE' and field.name != 'note' and field.name != 'force_save' %}
+                <div>
+                  <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                  {{ field }}
+                </div>
+                {% endif %}
+              {% endfor %}
+            </div>
+            <div class="event-checks">
+              <label>{{ events.empty_form.force_save }} {{ events.empty_form.force_save.label }}</label>
+              <label>{{ events.empty_form.DELETE }} Retirer cette formation</label>
+            </div>
+          </article>
+        </template>
+
+        <div class="actions">
+          <button type="button" class="btn" id="leader-add-event">＋ Ajouter une formation</button>
+          <button class="btn btn-primary" type="submit" name="action" value="preview" formnovalidate>
+            Vérifier et afficher l'aperçu →
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3 -->
+    {% if entries %}
+    <section class="card" data-leader-preview>
+      <div class="card-header">
+        <div class="step-number">3</div>
+        <div class="card-header-text">
+          <h2>Vérifier le lot</h2>
+          <div class="card-header-sub">Validation avant écriture définitive</div>
+        </div>
+      </div>
+      <div class="card-body">
+        {% if preview_token %}
+        <div class="alert alert-success" role="status">
+          <svg class="alert-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/></svg>
+          <div><strong>{{ entries|length }} formations</strong> prêtes à être approuvées. Aucune écriture effectuée. Les qualifications plus récentes seront préservées.</div>
+        </div>
+        {% endif %}
+
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Chef</th><th>Ligne / tâche</th><th>Niveau</th><th>Date réelle</th><th>Vérification</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for entry in entries %}
+              <tr>
+                <td><strong>{{ entry.employee }}</strong></td>
+                <td>{{ entry.line }} / {{ entry.task }}</td>
+                <td><span class="badge">{% if entry.level == 0 %}I{% elif entry.level == 1 %}L{% else %}U{% endif %}</span></td>
+                <td>{{ entry.date|date:'d/m/Y' }}</td>
+                <td>
+                  {% if entry.errors %}
+                    <div class="inline-error" role="alert">{{ entry.errors }}</div>
+                  {% else %}
+                    <span class="badge badge-success">✓ Valide</span>
+                  {% endif %}
+                  {% if entry.force_save %}
+                    <div class="inline-warning">⚠ Dérogation force_save demandée</div>
+                  {% endif %}
+                  {% for warning in entry.warnings %}
+                    <div class="inline-warning">⚠ {{ warning }}</div>
+                  {% endfor %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+        {% if preview_token %}
+        <input type="hidden" name="preview_token" value="{{ preview_token }}">
+        <div class="actions">
+          <div style="color:var(--text-muted);font-size:13px;flex:1">
+            ⏱ Confirmation valable 30 minutes. Toute modification exige un nouvel aperçu.
+          </div>
+          <button class="btn btn-primary" type="submit" name="action" value="confirm" formnovalidate>
+            ✓ Confirmer les {{ entries|length }} formations
+          </button>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+    {% endif %}
+  </form>
+</main>
+
+{{ leader_options|json_script:"leader-initial-options" }}
+<script src="{% static 'matrix/js/leader-historical-bulk.js' %}" defer></script>
+</body>
+</html>

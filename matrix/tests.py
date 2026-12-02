@@ -330,7 +330,7 @@ class TrainingRecordFormLevelLTests(TestCase):
 
         self.assertFalse(form.is_valid())
         self.assertIn(
-            "encore en attente d'approbation RH",
+            "en attente d'approbation RH",
             " ".join(
                 error.message
                 for error in form.non_field_errors().as_data()
@@ -371,8 +371,10 @@ class TrainingRecordFormLevelLTests(TestCase):
         self.record_i.save(update_fields=["approval_status"])
         form = self.make_level_l_form()
 
-        self.assertFalse(form.is_valid())
-        self.assertTrue(form.rh_request_created)
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertFalse(TrainingApprovalRequest.objects.filter(employee=self.employee).exists())
+        from .services_training_entry import submit_training_batch
+        submit_training_batch(user=form.user, payloads=[form.data])
         self.assertTrue(
             TrainingApprovalRequest.objects.filter(
                 employee=self.employee,

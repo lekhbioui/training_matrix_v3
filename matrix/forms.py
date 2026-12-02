@@ -9,7 +9,7 @@ import datetime
 from django.utils import timezone
 
 from matrix import models  
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from .models import Task, Employee, ProductionLine, MatrixEntry
 from django.core.mail import send_mail
 from django.core.exceptions import ValidationError
@@ -98,14 +98,14 @@ class EmployeeRHRegisterForm(forms.Form):
         ).strip().upper()
 
         # ✅ Vérifier dans PendingEmployee ET Employee
-        if PendingEmployee.objects.filter(matricule=matricule).exists():
+        if PendingEmployee.objects.filter(matricule__iexact=matricule).exists():
             raise forms.ValidationError(
                 f"❌ '{matricule}' est déjà pré-enregistré "
                 f"(en attente d'un chef d'équipe)."
             )
-        if Employee.objects.filter(matricule=matricule).exists():
+        if Employee.objects.filter(matricule__iexact=matricule).exists():
             raise forms.ValidationError(
-                f"❌ '{matricule}' est déjà un opérateur actif."
+                f"❌ '{matricule}' existe déjà. S'il est inactif, utilisez la réactivation RH."
             )
         return matricule
 
@@ -166,6 +166,7 @@ class EmployeeForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         self.user             = user
         self._found_pending   = None  # ← PendingEmployee trouvé
+        self._is_edit = bool(self.instance.pk)
 
         if user and not user.is_superuser:
             managed_lines = ProductionLine.objects.filter(
@@ -192,6 +193,22 @@ class EmployeeForm(forms.ModelForm):
                 "-- Sélectionnez une ligne --"
             )
 
+        if self.instance.pk:
+            for name in ('matricule', 'first_name', 'last_name', 'hire_date'):
+                self.fields[name].disabled = True
+            managed_lines = ProductionLine.objects.filter(team_leaders=user)
+            self.fields['visible_lines'].queryset = managed_lines
+            self.fields['visible_lines'].required = False
+            self.initial['visible_lines'] = self.instance.visible_lines.filter(
+                pk__in=managed_lines
+            )
+            # La ligne principale peut appartenir à un autre chef après un transfert.
+            self.fields['line'].queryset = ProductionLine.objects.filter(
+                pk=self.instance.line_id
+            )
+            self.fields['line'].disabled = False
+            self.fields['line'].required = False
+
     def validate_unique(self):
         """
         ✅ Ne pas vérifier l'unicité du matricule ici.
@@ -205,10 +222,18 @@ class EmployeeForm(forms.ModelForm):
             'matricule', ''
         ).strip().upper()
 
+        if self.instance.pk:
+            if matricule != self.instance.matricule.strip().upper():
+                raise forms.ValidationError("Le matricule ne peut pas être modifié.")
+            return self.instance.matricule
+
         if not matricule:
             raise forms.ValidationError(
                 "❌ Le matricule est obligatoire."
             )
+
+        if Employee.objects.filter(matricule__iexact=matricule, is_active=False).exists():
+            raise forms.ValidationError("Opérateur inactif : réactivation RH requise.")
 
         # ✅ Chercher dans PendingEmployee
         try:
@@ -223,7 +248,6 @@ class EmployeeForm(forms.ModelForm):
         # ✅ Vérifier si déjà un opérateur actif
         try:
             existing_emp = Employee.objects.get(matricule=matricule)
-
             # Déjà assigné à un autre chef
             if (existing_emp.manager and
                     existing_emp.manager != self.user):
@@ -256,18 +280,39 @@ class EmployeeForm(forms.ModelForm):
         line          = cleaned_data.get('line')
         visible_lines = cleaned_data.get('visible_lines')
 
-        if not visible_lines:
+        if self.instance.pk and (
+            not self.user or self.instance.manager_id != self.user.pk
+        ):
+            raise forms.ValidationError("Vous ne gérez pas cet opérateur.")
+
+        if not visible_lines and not self.instance.pk:
             raise forms.ValidationError(
                 "Veuillez sélectionner au moins une ligne."
             )
 
+        # Unchecking the current primary visibility also removes the assignment.
+        if (self._is_edit and line and visible_lines is not None
+                and self.fields['visible_lines'].queryset.filter(pk=line.pk).exists()
+                and line not in visible_lines):
+            cleaned_data['line'] = line = None
+
         # ✅ S'assurer que la ligne principale est dans visible_lines
-        if line and line not in visible_lines:
+        if line and visible_lines is not None and line not in visible_lines:
             lines_list = list(visible_lines)
             lines_list.append(line)
             cleaned_data['visible_lines'] = lines_list
 
         return cleaned_data
+
+    def _save_m2m(self):
+        if not self._is_edit:
+            return super()._save_m2m()
+        # Conserver les visibilités hors du périmètre du chef connecté.
+        lines = set(self.instance.visible_lines.exclude(team_leaders=self.user))
+        lines.update(self.cleaned_data.get('visible_lines', []))
+        if self.instance.line_id:
+            lines.add(self.instance.line)
+        self.instance.visible_lines.set(lines)
 
     def save(self, commit=True):
         """
@@ -275,6 +320,13 @@ class EmployeeForm(forms.ModelForm):
         ✅ Supprime le PendingEmployee après conversion.
         ✅ Ne crée PAS de doublon.
         """
+        if self.instance.pk:
+            instance = super().save(commit=False)
+            if commit:
+                instance.save(update_fields=['line'])
+                self._save_m2m()
+            return instance
+
         pending = self._found_pending
 
         if pending:
@@ -566,14 +618,13 @@ class TrainingRecordForm(forms.ModelForm):
     - Affiche dynamiquement les questions configurées par RH pour le niveau choisi.
     - Vérifie les réponses obligatoires et bloque l'enregistrement si une réponse bloquante est incorrecte.
 
-    Pour les niveaux L et U :
-    - Crée un TrainingRecord en statut 'PENDING' pour attacher le questionnaire.
-    - Crée une demande d'approbation RH (TrainingApprovalRequest).
+    La validation ne réalise aucune écriture. Les demandes RH sont créées
+    explicitement par le service de saisie après validation.
     """
 
     # Mettre False si tu souhaites autoriser un niveau I
     # même lorsqu'aucune question RH n'est configurée.
-    REQUIRE_QUESTIONNAIRE_FOR_LEVEL_I = True
+    REQUIRE_QUESTIONNAIRE_FOR_LEVEL_I = False
 
     line = forms.ModelChoiceField(
         queryset=ProductionLine.objects.none(),
@@ -611,6 +662,7 @@ class TrainingRecordForm(forms.ModelForm):
         self.user = kwargs.pop("user", None)
         self.selected_line_id = kwargs.pop("selected_line_id", None)
 
+        self.days_since_last = 0
         self.rh_request_created = False
         self.rh_request_info = None
         self.team_leader_employee = None
@@ -621,6 +673,26 @@ class TrainingRecordForm(forms.ModelForm):
 
         super().__init__(*args, **kwargs)
 
+        self.is_date_edit = bool(self.instance.pk)
+        self.original_date = self.instance.date
+        if self.is_date_edit:
+            self.edit_lines = list(self.instance.lines.all())
+            self.fields['employee'].queryset = Employee.active_objects.filter(pk=self.instance.employee_id)
+            self.fields['task'].queryset = Task.objects.filter(pk=self.instance.task_id)
+            # An old trainer may have left; correcting a date preserves that identity.
+            self.fields['trainer'].queryset = Employee.objects.filter(pk=self.instance.trainer_id)
+            self.fields['line'].queryset = self.instance.lines.all()
+            self.initial['line'] = self.edit_lines[0].pk if self.edit_lines else None
+            for name, field in self.fields.items():
+                field.disabled = name != 'date'
+            self.fields['line'].required = False
+            self.fields['date'].widget.format = '%Y-%m-%d'
+            self.fields['date'].widget.attrs['max'] = timezone.localdate().isoformat()
+            self.edit_questionnaire = TrainingQuestionnaire.objects.filter(
+                training_record=self.instance
+            ).prefetch_related('answers').first()
+            return
+
         today = timezone.now().date()
         self.fields["date"].widget.attrs["max"] = today.isoformat()
 
@@ -628,6 +700,13 @@ class TrainingRecordForm(forms.ModelForm):
             self.fields["date"].initial = today
 
         self._configure_user_fields()
+        self.fields['employee'].queryset = self.fields['employee'].queryset.prefetch_related(
+            Prefetch('visible_lines', queryset=self.fields['line'].queryset, to_attr='training_lines')
+        )
+        self.fields['line'].error_messages.update({
+            'required': "Sélectionnez une ligne de formation autorisée.",
+            'invalid_choice': "Cette ligne n'est pas autorisée pour le chef connecté.",
+        })
         self._load_questionnaire_fields()
 
     # ================================================================
@@ -636,10 +715,10 @@ class TrainingRecordForm(forms.ModelForm):
 
     def _configure_user_fields(self):
         if not self.user:
-            self.fields["employee"].queryset = Employee.objects.all().order_by("last_name", "first_name")
+            self.fields["employee"].queryset = Employee.active_objects.all().order_by("last_name", "first_name")
             self.fields["line"].queryset = ProductionLine.objects.all().order_by("code")
             self.fields["task"].queryset = Task.objects.all().order_by("order", "task_number")
-            self.fields["trainer"].queryset = Employee.objects.all().order_by("last_name", "first_name")
+            self.fields["trainer"].queryset = Employee.active_objects.all().order_by("last_name", "first_name")
             self.fields["line"].required = True
             self.show_line_field = True
             return
@@ -651,7 +730,7 @@ class TrainingRecordForm(forms.ModelForm):
             team_leader_employee_ids = self._get_all_team_leader_employee_ids()
 
             employees_queryset = (
-                Employee.objects.filter(
+                Employee.active_objects.filter(
                     visible_lines__in=self.user_lines,
                     manager=self.user,
                 )
@@ -688,12 +767,12 @@ class TrainingRecordForm(forms.ModelForm):
 
             self.fields["trainer"].required = False
             self.fields["trainer"].widget = forms.HiddenInput()
-            self.fields["trainer"].queryset = Employee.objects.none()
+            self.fields["trainer"].queryset = Employee.active_objects.none()
 
         else:
             self.fields["line"].queryset = ProductionLine.objects.all().order_by("code")
             self.fields["line"].required = True
-            self.fields["employee"].queryset = Employee.objects.all().order_by("last_name", "first_name")
+            self.fields["employee"].queryset = Employee.active_objects.all().order_by("last_name", "first_name")
 
             selected_line_id = self._get_selected_field_value("line") or self.selected_line_id
 
@@ -706,7 +785,7 @@ class TrainingRecordForm(forms.ModelForm):
             else:
                 self.fields["task"].queryset = Task.objects.all().order_by("order", "task_number")
 
-            self.fields["trainer"].queryset = Employee.objects.all().order_by("last_name", "first_name")
+            self.fields["trainer"].queryset = Employee.active_objects.all().order_by("last_name", "first_name")
             self.show_line_field = True
 
     def _find_employee_profile_for_user(self, user):
@@ -715,10 +794,10 @@ class TrainingRecordForm(forms.ModelForm):
             return None
         try:
             if hasattr(user, "employee_profile"):
-                return user.employee_profile
+                return user.employee_profile if user.employee_profile.is_active else None
         except Exception:
             pass
-        return Employee.objects.filter(
+        return Employee.active_objects.filter(
             Q(user=user)
             | Q(first_name__iexact=user.first_name, last_name__iexact=user.last_name)
             | Q(matricule__iexact=user.username)
@@ -728,7 +807,7 @@ class TrainingRecordForm(forms.ModelForm):
         """Retourne les IDs Employee correspondant aux chefs d'équipe."""
         team_leader_users = User.objects.filter(managed_lines__isnull=False).distinct()
         employee_ids = set(
-            Employee.objects.filter(user__in=team_leader_users).values_list("id", flat=True)
+            Employee.active_objects.filter(user__in=team_leader_users).values_list("id", flat=True)
         )
         for team_leader_user in team_leader_users:
             employee = self._find_employee_profile_for_user(team_leader_user)
@@ -739,7 +818,7 @@ class TrainingRecordForm(forms.ModelForm):
     def _get_selected_field_value(self, field_name):
         value = None
         if self.is_bound:
-            value = self.data.get(field_name)
+            value = self.data.get(self.add_prefix(field_name))
         else:
             value = self.initial.get(field_name)
             if value is None and self.instance.pk:
@@ -936,8 +1015,63 @@ class TrainingRecordForm(forms.ModelForm):
                         f"Le niveau {level_label} ne peut pas être enregistré.",
                     )
 
+    def _clean_date_edit(self, cleaned_data):
+        record = self.instance
+        if (not self.user or record.employee.manager_id != self.user.pk
+                or not self.edit_lines
+                or any(not line.team_leaders.filter(pk=self.user.pk).exists()
+                       or not record.employee.visible_lines.filter(pk=line.pk).exists()
+                       for line in self.edit_lines)):
+            raise ValidationError("Vous ne pouvez pas modifier cette formation sur ces lignes.")
+        date = cleaned_data.get('date')
+        if not date:
+            return cleaned_data
+        if date > timezone.localdate():
+            self.add_error('date', "La date ne peut pas être dans le futur.")
+        if record.level == TrainingLevel.IN_TRAINING and record.employee.hire_date:
+            if (date - record.employee.hire_date).days < 3:
+                self.add_error('date', "Minimum requis : 3 jours après l'embauche.")
+
+        # Les règles de création prennent le premier niveau approuvé par date.
+        for line in self.edit_lines:
+            records = TrainingRecord.objects.filter(
+                employee_id=record.employee_id, task_id=record.task_id, lines=line,
+            ).exclude(pk=record.pk)
+            for lower, upper, delay in (
+                (TrainingLevel.IN_TRAINING, TrainingLevel.SUPERVISED, 7),
+                (TrainingLevel.SUPERVISED, TrainingLevel.TRAINER, 21),
+            ):
+                if record.level not in (lower, upper):
+                    continue
+                lower_dates = list(records.filter(
+                    level=lower, approval_status=TrainingRecord.ApprovalStatus.APPROVED,
+                    date__isnull=False,
+                ).values_list('date', flat=True))
+                if record.level == lower and record.approval_status == TrainingRecord.ApprovalStatus.APPROVED:
+                    lower_dates.append(date)
+                first_date = min(lower_dates) if lower_dates else None
+                if record.level == upper:
+                    upper_dates = [date]
+                elif record.approval_status == TrainingRecord.ApprovalStatus.APPROVED:
+                    upper_dates = list(records.filter(level=upper, date__isnull=False).exclude(
+                        approval_status=TrainingRecord.ApprovalStatus.REJECTED
+                    ).values_list('date', flat=True))
+                    upper_dates += list(TrainingApprovalRequest.objects.filter(
+                        employee_id=record.employee_id, task_id=record.task_id, line=line,
+                        requested_level=upper, approved__isnull=True, training_date__isnull=False,
+                    ).values_list('training_date', flat=True))
+                else:
+                    upper_dates = []
+                if upper_dates and (first_date is None or any(
+                    (upper_date - first_date).days < delay for upper_date in upper_dates
+                )):
+                    self.add_error('date', f"Chronologie invalide sur {line} : délai minimum de {delay} jours entre niveaux.")
+        return cleaned_data
+
     def clean(self):
         cleaned_data = super().clean()
+        if self.is_date_edit:
+            return self._clean_date_edit(cleaned_data)
 
         employee = cleaned_data.get("employee")
         task = cleaned_data.get("task")
@@ -986,6 +1120,12 @@ class TrainingRecordForm(forms.ModelForm):
 
         if not task.lines.filter(pk=effective_line.pk).exists():
             raise ValidationError(f"❌ La tâche « {task} » n'appartient pas à la ligne « {effective_line.name} ».")
+
+        if TrainingApprovalRequest.objects.filter(
+            employee=employee, task=task, requested_level=new_level,
+            line=effective_line, approved__isnull=True,
+        ).exists():
+            raise ValidationError("Une demande RH est déjà en attente pour cette formation.")
 
         # ============================================================
         # NIVEAU I
@@ -1053,6 +1193,7 @@ class TrainingRecordForm(forms.ModelForm):
                 raise ValidationError(f"❌ Un niveau L existe déjà pour cette tâche sur la ligne « {effective_line.name} ».")
 
             days_since_i = (training_date - record_i.date).days
+            self.days_since_last = days_since_i
             if days_since_i < 7:
                 possible_date = record_i.date + timedelta(days=7)
                 raise ValidationError(
@@ -1065,17 +1206,7 @@ class TrainingRecordForm(forms.ModelForm):
             if any(self.errors):
                 return cleaned_data
 
-            request_object, created = self._create_rh_request(
-                employee=employee, task=task, new_level=new_level,
-                days_since_last=days_since_i, training_date=training_date, line=effective_line
-            )
-
-            self.rh_request_created = True
-            self.rh_request_info = {
-                "request": request_object, "created": created,
-                "employee": employee, "task": task, "level": "L (Approuvé)", "level_code": "L", "line": effective_line
-            }
-            raise ValidationError("RH_REQUEST_CREATED", code="rh_request_pending")
+            return cleaned_data
 
         # ============================================================
         # NIVEAU U
@@ -1108,6 +1239,7 @@ class TrainingRecordForm(forms.ModelForm):
                 raise ValidationError(f"❌ Un niveau U existe déjà pour cette tâche sur la ligne « {effective_line.name} ».")
 
             days_since_l = (training_date - record_l.date).days
+            self.days_since_last = days_since_l
             if days_since_l < 21:
                 possible_date = record_l.date + timedelta(days=21)
                 raise ValidationError(
@@ -1120,17 +1252,7 @@ class TrainingRecordForm(forms.ModelForm):
             if any(self.errors):
                 return cleaned_data
 
-            request_object, created = self._create_rh_request(
-                employee=employee, task=task, new_level=new_level,
-                days_since_last=days_since_l, training_date=training_date, line=effective_line
-            )
-
-            self.rh_request_created = True
-            self.rh_request_info = {
-                "request": request_object, "created": created,
-                "employee": employee, "task": task, "level": "U (Formateur)", "level_code": "U", "line": effective_line
-            }
-            raise ValidationError("RH_REQUEST_CREATED", code="rh_request_pending")
+            return cleaned_data
 
         return cleaned_data
 
@@ -1139,6 +1261,12 @@ class TrainingRecordForm(forms.ModelForm):
     # ================================================================
 
     def _save_questionnaire_for_record(self, record):
+        if record.level == TrainingLevel.IN_TRAINING:
+            from .services import save_level_i_questionnaire
+            return save_level_i_questionnaire(
+                training_record=record, form=self, answered_by=self.user,
+                line=self.cleaned_data["line"],
+            )
         if not self.training_questions:
             return
 
@@ -1192,6 +1320,26 @@ class TrainingRecordForm(forms.ModelForm):
 
     def save(self, commit=True):
         instance = super().save(commit=False)
+        if self.is_date_edit:
+            if commit and instance.date != self.original_date:
+                with transaction.atomic():
+                    instance.save(update_fields=['date'])
+                    TrainingApprovalRequest.objects.filter(training_record=instance).update(
+                        training_date=instance.date
+                    )
+                    # Une correction de date ne doit ni créer ni changer un niveau.
+                    entry = MatrixEntry.objects.select_for_update().filter(
+                        employee=instance.employee, task=instance.task, level=instance.level,
+                    ).first()
+                    if (entry and instance.approval_status == TrainingRecord.ApprovalStatus.APPROVED
+                            and (entry.last_trained == self.original_date
+                                 or entry.last_trained is None or instance.date > entry.last_trained)):
+                        latest = TrainingRecord.objects.filter(
+                            employee=instance.employee, task=instance.task, level=entry.level,
+                            approval_status=TrainingRecord.ApprovalStatus.APPROVED, date__isnull=False,
+                        ).order_by('-date').values_list('date', flat=True).first()
+                        MatrixEntry.objects.filter(pk=entry.pk).update(last_trained=latest)
+            return instance
         if commit:
             instance.save()
             self.save_m2m()
@@ -1218,40 +1366,6 @@ class TrainingRecordForm(forms.ModelForm):
                 if l.pk != excluded_line.pk:
                     line_names.add(l.name)
         return sorted(line_names)
-
-    def _create_rh_request(self, employee, task, new_level, days_since_last, training_date, line):
-        existing_request = TrainingApprovalRequest.objects.filter(
-            employee=employee, task=task, requested_level=new_level, approved__isnull=True, line=line
-        ).first()
-
-        if existing_request:
-            return existing_request, False
-
-        with transaction.atomic():
-            record = TrainingRecord.objects.create(
-                employee=employee,
-                task=task,
-                level=new_level,
-                date=training_date,
-                approval_status=TrainingRecord.ApprovalStatus.PENDING,
-                trainer=None,
-            )
-            record.lines.add(line)
-
-            self._save_questionnaire_for_record(record)
-
-            request_object = TrainingApprovalRequest.objects.create(
-                employee=employee,
-                task=task,
-                requested_level=new_level,
-                requested_by=self.user,
-                training_date=training_date,
-                line=line,
-                training_record=record,
-            )
-
-        self._send_rh_email(employee, task, new_level, days_since_last, training_date, request_object, line)
-        return request_object, True
 
     def _send_rh_email(self, employee, task, new_level, days_since_last, training_date, request_object, line):
         rh_emails = getattr(settings, "RH_EMAILS", [])
@@ -1523,7 +1637,7 @@ class RHTeamLeaderTrainingForm(forms.ModelForm):
             managed_lines__isnull=False
         ).distinct().values_list('id', flat=True)
         
-        employees_via_user = Employee.objects.filter(user_id__in=team_leader_user_ids)
+        employees_via_user = Employee.active_objects.filter(user_id__in=team_leader_user_ids)
         
         q_filters = Q()
         for tl_user in User.objects.filter(id__in=team_leader_user_ids):
@@ -1533,7 +1647,7 @@ class RHTeamLeaderTrainingForm(forms.ModelForm):
             ) | Q(matricule__iexact=tl_user.username)
         
         if q_filters:
-            employees_via_match = Employee.objects.filter(q_filters)
+            employees_via_match = Employee.active_objects.filter(q_filters)
             team_leader_employees = (employees_via_user | employees_via_match).distinct()
         else:
             team_leader_employees = employees_via_user
@@ -1596,13 +1710,7 @@ class RHTeamLeaderTrainingForm(forms.ModelForm):
         # ═══════════════════════════════════════════════════════════════════
         # Récupérer le dernier enregistrement pour CETTE LIGNE
         # ═══════════════════════════════════════════════════════════════════
-        last_record = TrainingRecord.objects.filter(
-            employee=employee,
-            task=task,
-            lines=line
-        ).exclude(
-            approval_status=TrainingRecord.ApprovalStatus.REJECTED
-        ).order_by('-date').first()
+        last_record = self.get_last_record(employee, task, line)
         
         # ═══════════════════════════════════════════════════════════════════
         # Premier enregistrement pour cette ligne
@@ -1700,6 +1808,16 @@ class RHTeamLeaderTrainingForm(forms.ModelForm):
         
         return cleaned_data
 
+    def get_last_record(self, employee, task, line):
+        """Extension point for a validated, unsaved historical batch."""
+        return TrainingRecord.objects.filter(
+            employee=employee,
+            task=task,
+            lines=line
+        ).exclude(
+            approval_status=TrainingRecord.ApprovalStatus.REJECTED
+        ).order_by('-date').first()
+
     def add_warning(self, message):
         """Ajoute un avertissement (pas une erreur bloquante)"""
         if not hasattr(self, '_warnings'):
@@ -1750,7 +1868,7 @@ class ProductionLineForm(forms.ModelForm):
 
 class EmployeeTransferForm(forms.Form):
     employee = forms.ModelChoiceField(
-        queryset=Employee.objects.all(),
+        queryset=Employee.active_objects.all(),
         label="Employé",
         widget=forms.Select(attrs={'class': 'form-select'})
     )
@@ -1856,7 +1974,7 @@ class EmployeeFormRH(forms.ModelForm):
         matricule = self.cleaned_data.get('matricule', '').strip().upper()
 
         # Vérifier doublon (sauf modification)
-        qs = Employee.objects.filter(matricule=matricule)
+        qs = Employee.objects.filter(matricule__iexact=matricule)
         if self.instance.pk:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
@@ -1869,6 +1987,17 @@ class EmployeeFormRH(forms.ModelForm):
         cleaned_data  = super().clean()
         line          = cleaned_data.get('line')
         manager       = cleaned_data.get('manager')
+
+        if self.instance.pk:
+            previous = Employee.objects.filter(pk=self.instance.pk).values(
+                "is_active", "line_id", "manager_id",
+            ).first()
+            if previous and not previous["is_active"]:
+                if ((line.pk if line else None) != previous["line_id"]
+                        or (manager.pk if manager else None) != previous["manager_id"]):
+                    raise ValidationError("Réactivez l'opérateur avant de modifier sa ligne ou son responsable.")
+                # Do not automatically assign the first leader to an inactive.
+                return cleaned_data
 
         if line:
             team_leaders  = line.team_leaders.all()
@@ -1907,7 +2036,7 @@ class EmployeeFormRH(forms.ModelForm):
 class RequalificationForm(TrainingPlanImageForm):
     """Validate the existing global/per-task flow before any persistence."""
 
-    employee_id = forms.ModelChoiceField(queryset=Employee.objects.none(), label="Employé")
+    employee_id = forms.ModelChoiceField(queryset=Employee.active_objects.none(), label="Employé")
     line_id = forms.ModelChoiceField(queryset=ProductionLine.objects.all(), required=False, label="Ligne")
     task_id = forms.ModelChoiceField(queryset=Task.objects.all(), required=False, label="Tâche")
     result = forms.ChoiceField(choices=models.RequalificationApprovalRequest.RESULT_CHOICES, label="Résultat")
@@ -1923,7 +2052,7 @@ class RequalificationForm(TrainingPlanImageForm):
         self.user = user
         self.direct_leader = direct_leader
         is_rh = user.is_superuser or user.groups.filter(name="RH").exists()
-        employees = Employee.objects.all()
+        employees = Employee.active_objects.all()
         if direct_leader:
             employees = employees.filter(user__managed_lines__isnull=False).distinct()
         elif not is_rh:
@@ -1964,7 +2093,7 @@ class TeamLeaderTransferForm(forms.Form):
     """Formulaire de transfert pour les chefs d'équipe"""
     
     employee = forms.ModelChoiceField(
-        queryset=Employee.objects.none(),
+        queryset=Employee.active_objects.none(),
         label="Employé à transférer",
         widget=forms.Select(attrs={'class': 'form-control select2'})
     )
@@ -1989,7 +2118,7 @@ class TeamLeaderTransferForm(forms.Form):
         super().__init__(*args, **kwargs)
         if user:
             # Le chef ne voit que ses propres employés
-            self.fields['employee'].queryset = Employee.objects.filter(
+            self.fields['employee'].queryset = Employee.active_objects.filter(
                 manager=user
             ).select_related('line').order_by('last_name', 'first_name')
 

@@ -7,6 +7,8 @@ from django.db.models import F, Q
 from django.urls import reverse
 from django.utils import timezone
 
+from .services_employee_status import require_active_employee
+
 from .models import (
     Employee, MatrixEntry, RequalificationApprovalRequest,
     RequalificationRecord, Task, TrainingRecord,
@@ -19,6 +21,8 @@ LEADER_REQUALIFICATION_DAYS = 188
 
 def leader_requalification_block_reason(employee, line, today):
     """Only the supervisor's global leader/line workflow uses this policy."""
+    if not employee.is_active:
+        return "Opérateur inactif."
     if RequalificationApprovalRequest.objects.filter(
         employee=employee, line=line, approved__isnull=True,
     ).exists():
@@ -123,6 +127,7 @@ def create_requalification(*, form, user, direct_leader=False):
         raise ValidationError("Le formulaire de requalification est invalide.")
     data = form.cleaned_data
     employee, line, task = data["employee_id"], data.get("line_id"), data.get("task_id")
+    require_active_employee(employee.pk)
     is_rh = is_requalification_rh(user)
     direct = is_rh or direct_leader
     if direct_leader:
@@ -163,6 +168,7 @@ def create_requalification(*, form, user, direct_leader=False):
     stored_name = None
     try:
         with transaction.atomic():
+            require_active_employee(employee.pk)
             if direct_leader:
                 _validate_and_lock_leader_requalification(employee, line, user, date)
             if not direct and RequalificationApprovalRequest.objects.filter(
@@ -205,6 +211,7 @@ def _decide_requalification(*, req, user, approve, decision_notes):
     if req.approved is not None:
         raise ValidationError("Cette demande a déjà été traitée.")
     if approve:
+        require_active_employee(req.employee_id)
         # No status, record or line write may precede this check.
         req.validate_training_plan_for_approval()
     decision_date = timezone.now()

@@ -1261,6 +1261,19 @@
 
         }
 
+
+        .btn-primary {
+    background: linear-gradient(135deg, var(--accent-blue) 0%, var(--primary-blue) 100%);
+    color: #FFFFFF;
+    border: 2px solid transparent;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.25);
+}
+
+.btn-primary:hover {
+    background: linear-gradient(135deg, #1D4ED8 0%, var(--primary-navy) 100%);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 20px rgba(37, 99, 235, 0.35);
+}
     </style>
 
 </head>
@@ -1340,19 +1353,32 @@
 
         <!-- PAGE HEADING -->
 
-        <div class="page-heading">
+       <!-- PAGE HEADING -->
 
-            <h1>
-                Gestion des formations
-            </h1>
+<div class="page-heading" style="display:flex; align-items:flex-start; justify-content:space-between; gap:20px; flex-wrap:wrap;">
 
-            <p>
-                Enregistrez les formations des chefs d'équipe
-                et suivez leur progression dans la matrice
-                de compétences.
-            </p>
+    <div style="flex:1; min-width:240px;">
+        <h1>
+            Gestion des formations
+        </h1>
+        <p>
+            Enregistrez les formations des chefs d'équipe
+            et suivez leur progression dans la matrice
+            de compétences.
+        </p>
+    </div>
 
-        </div>
+    {% if show_leader_historical_bulk %}
+    <a href="{% url 'leader_historical_bulk' %}"
+       class="btn btn-primary"
+       style="margin-top:4px; white-space:nowrap;">
+        <i class="fas fa-clock-rotate-left"></i>
+        Saisie historique groupée
+        <i class="fas fa-arrow-right" style="font-size:11px; opacity:.7;"></i>
+    </a>
+    {% endif %}
+
+</div>
 
 
         <!-- =====================================
